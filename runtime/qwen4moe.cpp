@@ -1707,7 +1707,7 @@ void Qwen4MoeSession::export_state(int seq, const Qwen4MoeSnapshot &s, uint8_t *
                 " (the snapshot's position - 1)");
     const size_t base_bytes = state_bytes(n, from);
     if (kv_format_ == KvFormat::Bf16z) {
-        kv_pool_->check_bf16z_overflow("Qwen4MoeSession::export_state", sq.copy_stream);
+        kv_pool_->check_bf16z_overflow("Qwen4MoeSession::export_state", sq.copy_stream, /*clear_on_err=*/false);
         FAF_CHECK(bytes >= base_bytes, "Qwen4MoeSession::export_state: buffer ", bytes,
                     " bytes < base state ", base_bytes);
     } else {
@@ -1924,6 +1924,7 @@ void Qwen4MoeSession::import_state(int seq, const uint8_t *in, size_t bytes, int
     PleHistory hist;
     std::memcpy(&hist, cur, sizeof(PleHistory));
     cur += sizeof(PleHistory);
+    try {
     for (size_t l = 0; l < sq.conv_state.size(); ++l) {
         if (D.is_attention[l]) {
             const int ai = attn_idx_[l];
@@ -1993,6 +1994,11 @@ void Qwen4MoeSession::import_state(int seq, const uint8_t *in, size_t bytes, int
         cur += sizeof(KvPagePool::Bf16zNativeFooter);
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4MoeSession::import_state");
+    } catch (...) {
+        (void)hipStreamSynchronize(stream_);
+        reset_seq_state(sq);
+        throw;
+    }
     sq.ple_hist = hist;
     sq.rope_delta = hdr.rope_delta;
     sq.history_ever_interleaved = hdr.has_image == 1;

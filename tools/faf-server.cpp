@@ -220,7 +220,8 @@ ServerConfig::MemoryBreakdown build_memory_breakdown(
                    starts_with(name, "PLE conv state") || starts_with(name, "snapshot PLE conv state") ||
                    starts_with(name, "spare PLE conv state") || starts_with(name, "PLE history") ||
                    starts_with(name, "slot block table") || name == "m5_block_table" ||
-                   starts_with(name, "kv copy")) {
+                   starts_with(name, "kv copy") || starts_with(name, "bf16z") ||
+                   starts_with(name, "new K | V rows (bf16z)")) {
             mb.kv_bytes += bytes;
         } else if (starts_with(name, "rabitq.") || starts_with(name, "rabitq_") ||
                    starts_with(name, "lm_head.draft_") || name == "draft" || starts_with(name, "draft2s") ||

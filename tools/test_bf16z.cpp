@@ -825,8 +825,9 @@ void test_gqa_bf16z_0ulp(hipStream_t stream) {
     run_case(16, 2, 256, 32, 1024, true, false);   // 2tok_g8 gathered
     run_case(24, 2, 256, 32, 1024, false, false);  // 4tok_g12 dense
     run_case(24, 2, 256, 32, 1024, true, false);   // 4tok_g12 gathered
-    run_case(24, 2, 256, 512, 512, true, true);    // G=12 partial + out_t_pad (C1)
-    std::printf("[PASS] bf16z GQA attention_wmma 0-ULP (2tok_g8, 4tok_g12, gathered, out_t_pad=512)\n");
+    run_case(24, 2, 256, 512, 512, true, true);    // G=12 4tok_g12 + out_t_pad=512
+    run_case(8, 2, 256, 512, 512, true, true);     // G=4 attention_partial_wmma_kernel + out_t_pad=512 (C1!)
+    std::printf("[PASS] bf16z GQA attention_wmma 0-ULP (2tok_g8, 4tok_g12, partial G=4, gathered, out_t_pad=512)\n");
 }
 
 void test_midpage_promote_and_exhaust_recovery(hipStream_t stream) {
@@ -889,6 +890,56 @@ void test_midpage_promote_and_exhaust_recovery(hipStream_t stream) {
         bf16z_reader_probe_gpu({dp.get(), dq.get(), nullptr, (int64_t)ps, w, novf}, 4, ko.get(), vo.get(), stream);
         FAF_HIP_CHECK(hipStreamSynchronize(stream), "m2 sync");
         FAF_CHECK(ko.to_host() == h && vo.to_host() == h, "bf16z_reader_probe_gpu mismatch for W=", w);
+    }
+    // NEW CRITICAL-1 / NEW HIGH-1 / mtp_bf16z=false checks:
+    {
+        faf::runtime::KvPoolSpec mspec;
+        mspec.n_attn_layers = 1;
+        mspec.act = Act::BF16;
+        mspec.kv_bf16z = true;
+        mspec.W = 256;
+        mspec.has_mtp = true;
+        mspec.mtp_bf16z = false;
+        mspec.mtp_W = 256;
+        faf::runtime::KvPagePool mpool(mspec, 4 * kBf16zPageRows, /*precommit=*/false);
+        std::vector<int32_t> ptoks(kBf16zPageRows, 42);
+        std::vector<int32_t> bt1, bt2;
+        FAF_CHECK(mpool.ensure_pages(bt1, kBf16zPageRows), "mpool ensure bt1");
+        mpool.publish_pages(bt1, ptoks.data(), 1);
+        mpool.release_all(bt1);
+        FAF_CHECK(mpool.cached_pages() == 1, "expected 1 cached page");
+        mpool.reset_bf16z_overflow(stream);
+        std::vector<int32_t> got_p;
+        FAF_CHECK(!mpool.acquire_shared_prefix(ptoks.data(), 1, got_p),
+                  "reset_bf16z_overflow MUST clear prefix_map_!");
+        FAF_CHECK(mpool.cached_pages() == 0, "expected 0 cached pages after reset_bf16z_overflow");
+
+        // CoW ensure_private_page popping an unindexed dead page holding raw_slot >= 0 must NOT leak it!
+        faf::runtime::KvPoolSpec cspec = mspec;
+        cspec.mtp_bf16z = true;
+        faf::runtime::KvPagePool cpool(cspec, 4 * kBf16zPageRows, /*precommit=*/true);
+        const int32_t max_slots = cpool.bf16z_overflow().max_slots;
+        std::vector<uint16_t> noise(static_cast<size_t>(kBf16zPageRows * 256));
+        for (size_t i = 0; i < noise.size(); ++i) noise[i] = static_cast<uint16_t>((i * 7919u + 12345u) & 0xFFFFu);
+        auto d_noise = DeviceBuffer<uint16_t>::from_host(noise, "nh1_noise");
+        std::vector<int32_t> bta;
+        FAF_CHECK(cpool.ensure_pages(bta, kBf16zPageRows), "cpool ensure bta");
+        auto d_bta = DeviceBuffer<int32_t>::from_host(bta, "nh1_bta");
+        for (int iter = 0; iter < max_slots + 8; ++iter) {
+            bf16z_encode_paged_plane(d_noise.get(), 256, kBf16zPageRows, 0, cpool.attn_k_base(0),
+                                     (int64_t)cpool.page_bytes(), d_bta.get(), 256, kBf16zDefaultBase,
+                                     cpool.bf16z_overflow(), stream);
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "nh1 enc");
+            cpool.retain_page(bta[0]);
+            std::vector<int32_t> btb{bta[0]};
+            // Free a dead unindexed page? Even simpler: release btb's copy after CoW so the next iter pops it from lru_head_.
+            FAF_CHECK(cpool.ensure_private_page(btb, 0, stream), "nh1 cow");
+            cpool.release_page(bta[0]);
+            bta[0] = btb[0];
+            d_bta = DeviceBuffer<int32_t>::from_host(bta, "nh1_bta2");
+            cpool.check_bf16z_overflow("nh1 cow leak check", stream);
+        }
+        std::printf("[PASS] bf16z NEW CRITICAL-1 (reset clears prefix_map_), NEW HIGH-1 (CoW reclaim), mtp_bf16z=false\n");
     }
     std::printf("[PASS] bf16z_reader_probe_gpu W=32/64/96 exact 0-ULP (M2)\n");
 }

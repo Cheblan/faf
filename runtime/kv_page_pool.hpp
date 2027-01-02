@@ -148,7 +148,7 @@ public:
     size_t bf16z_overflow_bytes() const { return bf16z_raw_slab_.size() * sizeof(uint16_t); }
     // Reads bf16z_err_flag_ back on `stream` (no-op when !spec_.kv_bf16z). Clears the flag before throwing so one
     // overflow failure never bricks subsequent requests on other slots.
-    void check_bf16z_overflow(const char *what, hipStream_t stream = nullptr) const;
+    void check_bf16z_overflow(const char *what, hipStream_t stream = nullptr, bool clear_on_err = true) const;
     void clear_bf16z_err_flag(hipStream_t stream = nullptr) const;
     // Resets bf16z overflow allocator & error flag (and zeroes slab headers). ONLY call when all slots are reset/idle!
     void reset_bf16z_overflow(hipStream_t stream = nullptr);

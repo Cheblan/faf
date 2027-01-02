@@ -482,23 +482,28 @@ bool KvPagePool::ensure_private_page(std::vector<int32_t> &block_table, size_t p
         refcount_[(size_t)new_pid] = 1;
         block_table[page_idx] = new_pid;
     }
+    std::vector<uint32_t> bf16z_offs;
+    if (spec_.kv_bf16z) {
+        bf16z_offs.reserve(attn_k_off_.size() + attn_v_off_.size() + (spec_.has_mtp && spec_.mtp_bf16z ? 2u : 0u));
+        for (size_t off : attn_k_off_) bf16z_offs.push_back(static_cast<uint32_t>(off));
+        for (size_t off : attn_v_off_) bf16z_offs.push_back(static_cast<uint32_t>(off));
+        if (spec_.has_mtp && spec_.mtp_bf16z) {
+            bf16z_offs.push_back(static_cast<uint32_t>(mtp_k_off_));
+            bf16z_offs.push_back(static_cast<uint32_t>(mtp_v_off_));
+        }
+        // NEW HIGH-1 fix: free any raw_slots previously owned by `new_pid` BEFORE D2D overwrite clobbers its headers!
+        kernels::bf16z_release_page_planes(slab_.get() + (size_t)new_pid * page_bytes_, bf16z_offs.data(),
+                                           static_cast<int>(bf16z_offs.size()), bf16z_ovf_, stream);
+    }
     FAF_HIP_CHECK(hipMemcpyAsync(slab_.get() + (size_t)new_pid * page_bytes_,
                                    slab_.get() + (size_t)old_pid * page_bytes_, page_bytes_,
                                    hipMemcpyDeviceToDevice, stream),
                     "KvPagePool::ensure_private_page: D2D copy");
     if (spec_.kv_bf16z) {
-        std::vector<uint32_t> offs;
-        offs.reserve(attn_k_off_.size() + attn_v_off_.size() + (spec_.has_mtp && spec_.mtp_bf16z ? 2u : 0u));
-        for (size_t off : attn_k_off_) offs.push_back(static_cast<uint32_t>(off));
-        for (size_t off : attn_v_off_) offs.push_back(static_cast<uint32_t>(off));
-        if (spec_.has_mtp && spec_.mtp_bf16z) {
-            offs.push_back(static_cast<uint32_t>(mtp_k_off_));
-            offs.push_back(static_cast<uint32_t>(mtp_v_off_));
-        }
         uint8_t *new_page = slab_.get() + (size_t)new_pid * page_bytes_;
-        for (size_t i = 0; i < offs.size(); i += kernels::kMaxBf16zCowPlanes) {
-            const int cnt = static_cast<int>(std::min<size_t>(kernels::kMaxBf16zCowPlanes, offs.size() - i));
-            kernels::bf16z_cow_fixup_page(new_page, offs.data() + i, cnt, spec_.W, bf16z_ovf_, stream);
+        for (size_t i = 0; i < bf16z_offs.size(); i += kernels::kMaxBf16zCowPlanes) {
+            const int cnt = static_cast<int>(std::min<size_t>(kernels::kMaxBf16zCowPlanes, bf16z_offs.size() - i));
+            kernels::bf16z_cow_fixup_page(new_page, bf16z_offs.data() + i, cnt, spec_.W, bf16z_ovf_, stream);
         }
         uint32_t err = 0u;
         FAF_HIP_CHECK(hipMemcpyAsync(&err, bf16z_err_flag_.get(), sizeof(uint32_t), hipMemcpyDeviceToHost, stream),
@@ -506,10 +511,8 @@ bool KvPagePool::ensure_private_page(std::vector<int32_t> &block_table, size_t p
         FAF_HIP_CHECK(hipStreamSynchronize(stream), "KvPagePool::ensure_private_page: sync");
         if (err != 0u) {
             // Reclaim any raw_slots allocated on planes 0..k-1 before rolling back new_pid, and clear sticky err_flag.
-            for (size_t off : offs) {
-                kernels::bf16z_release_page_raw_slots(slab_.get() + off, (int64_t)page_bytes_, nullptr,
-                                                      new_pid, new_pid + 1, bf16z_ovf_, stream);
-            }
+            kernels::bf16z_release_page_planes(new_page, bf16z_offs.data(),
+                                               static_cast<int>(bf16z_offs.size()), bf16z_ovf_, stream);
             FAF_HIP_CHECK(hipMemsetAsync(bf16z_err_flag_.get(), 0, sizeof(uint32_t), stream),
                           "KvPagePool::ensure_private_page: clear bf16z err");
             FAF_HIP_CHECK(hipStreamSynchronize(stream), "KvPagePool::ensure_private_page: rollback sync");
@@ -651,20 +654,30 @@ void KvPagePool::clear_bf16z_err_flag(hipStream_t stream) const {
     FAF_HIP_CHECK(hipStreamSynchronize(stream), "KvPagePool::clear_bf16z_err_flag sync");
 }
 
-void KvPagePool::check_bf16z_overflow(const char *what, hipStream_t stream) const {
+void KvPagePool::check_bf16z_overflow(const char *what, hipStream_t stream, bool clear_on_err) const {
     if (!spec_.kv_bf16z) return;
     uint32_t err = 0u;
     FAF_HIP_CHECK(hipMemcpyAsync(&err, bf16z_err_flag_.get(), sizeof(uint32_t), hipMemcpyDeviceToHost, stream),
                   what, ": bf16z err d2h");
     FAF_HIP_CHECK(hipStreamSynchronize(stream), what, ": bf16z err sync");
     if (err != 0u) {
-        clear_bf16z_err_flag(stream);
+        if (clear_on_err) clear_bf16z_err_flag(stream);
         FAF_FAIL(what, ": bf16z raw overflow slab exhausted (max_slots=", bf16z_ovf_.max_slots, ")");
     }
 }
 
 void KvPagePool::reset_bf16z_overflow(hipStream_t stream) {
     if (!spec_.kv_bf16z) return;
+    // NEW CRITICAL-1 fix: clear all prefix-cache index metadata BEFORE zeroing slab_, so no later request can
+    // hit a published prefix and attend over wiped all-zero pages.
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        prefix_map_.clear();
+        std::fill(chain_hash_.begin(), chain_hash_.end(), 0u);
+        std::fill(parent_hash_.begin(), parent_hash_.end(), 0u);
+        std::fill(page_index_.begin(), page_index_.end(), -1);
+        for (auto &tv : page_tokens_) tv.clear();
+    }
     // Zero slab headers/data too so no freed page retains a stale (flags=1, raw_slot>=0) that would
     // double-free an active overflow slot on its next re-initialization.
     FAF_HIP_CHECK(hipMemsetAsync(slab_.get(), 0, slab_.size(), stream), "KvPagePool::reset_bf16z_overflow: slab");
@@ -779,14 +792,16 @@ void KvPagePool::bf16z_full_page_range(int64_t from, int64_t n, int64_t &p_first
 
 namespace {
 void validate_bf16z_native_page(const uint8_t *pg, int64_t W, const char *what) {
-    const auto *hdr = reinterpret_cast<const kernels::Bf16zPageHdr *>(pg);
-    FAF_CHECK(hdr->raw_slot == -1, what, ": verbatim bf16z page has raw_slot=", hdr->raw_slot, " (expected -1)");
-    FAF_CHECK(hdr->e_base <= 255u, what, ": invalid e_base=", hdr->e_base);
-    FAF_CHECK(hdr->n_esc <= static_cast<uint32_t>(kernels::kBf16zMaxEsc), what, ": invalid n_esc=", hdr->n_esc);
-    FAF_CHECK((hdr->flags & ~1u) == 0u, what, ": invalid flags=", hdr->flags);
-    const auto *row_esc = reinterpret_cast<const uint64_t *>(pg + kernels::bf16z_row_esc_offset(W));
+    kernels::Bf16zPageHdr hdr{};
+    std::memcpy(&hdr, pg, sizeof(hdr));
+    FAF_CHECK(hdr.raw_slot == -1, what, ": verbatim bf16z page has raw_slot=", hdr.raw_slot, " (expected -1)");
+    FAF_CHECK(hdr.e_base <= 255u, what, ": invalid e_base=", hdr.e_base);
+    FAF_CHECK(hdr.n_esc <= static_cast<uint32_t>(kernels::kBf16zMaxEsc), what, ": invalid n_esc=", hdr.n_esc);
+    FAF_CHECK(hdr.flags == 1u, what, ": invalid flags=", hdr.flags, " (expected 1)");
+    const uint8_t *re_base = pg + kernels::bf16z_row_esc_offset(W);
     for (int64_t r = 0; r < kernels::kBf16zPageRows; ++r) {
-        const uint64_t re = row_esc[r];
+        uint64_t re = 0ull;
+        std::memcpy(&re, re_base + static_cast<size_t>(r) * sizeof(uint64_t), sizeof(re));
         if ((re & 1ull) != 0ull) {
             const uint32_t off = static_cast<uint32_t>((re >> 8) & 0xFFFFull);
             const uint32_t cnt = static_cast<uint32_t>((re >> 24) & 0xFFFFull);

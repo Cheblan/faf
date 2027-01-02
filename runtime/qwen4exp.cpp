@@ -1737,7 +1737,7 @@ void Qwen4ExpSession::export_state(int seq, const Qwen4ExpSnapshot &s, uint8_t *
                 " (the snapshot's position - 1)");
     const size_t base_bytes = state_bytes(n, from);
     if (kv_format_ == KvFormat::Bf16z) {
-        kv_pool_->check_bf16z_overflow("Qwen4ExpSession::export_state", sq.copy_stream);
+        kv_pool_->check_bf16z_overflow("Qwen4ExpSession::export_state", sq.copy_stream, /*clear_on_err=*/false);
         FAF_CHECK(bytes >= base_bytes, "Qwen4ExpSession::export_state: buffer ", bytes,
                     " bytes < base state ", base_bytes);
     } else {
@@ -1946,6 +1946,7 @@ void Qwen4ExpSession::import_state(int seq, const uint8_t *in, size_t bytes, int
     PleHistory hist;
     std::memcpy(&hist, cur, sizeof(PleHistory));
     cur += sizeof(PleHistory);
+    try {
     for (size_t l = 0; l < sq.conv_state.size(); ++l) {
         if (D.is_attention[l]) {
             const int ai = attn_idx_[l];
@@ -2004,6 +2005,11 @@ void Qwen4ExpSession::import_state(int seq, const uint8_t *in, size_t bytes, int
         cur += sizeof(KvPagePool::Bf16zNativeFooter);
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4ExpSession::import_state");
+    } catch (...) {
+        (void)hipStreamSynchronize(stream_);
+        reset_seq_state(sq);
+        throw;
+    }
     sq.ple_hist = hist;
     sq.rope_delta = hdr.rope_delta;
     sq.history_ever_interleaved = hdr.has_image == 1;
@@ -2055,17 +2061,22 @@ std::vector<float> Qwen4ExpSession::read_back(size_t n_floats, const char *what,
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4ExpSession::read_back", what, ": end of the forward");
     const std::string tag = std::string("Qwen4ExpSession") + what;
     if (*bf16z_err != 0u) {
-        const size_t entry_b = sizeof(KvPagePool::Bf16zNativeOvfHdr) + kernels::bf16z_raw_plane_bytes(m_.dims().hkv * m_.dims().hd);
-        for (size_t s = 0; s < seqs_.size(); ++s) {
-            const auto &sq = *seqs_[s];
-            const int64_t np = std::max<int64_t>(sq.pos, sq.ensured_rows);
-            for (int ai = 0; ai < kv_pool_->spec().n_attn_layers; ++ai) {
-                const size_t bk = kv_pool_->bf16z_native_ovf_bytes(sq.block_table, kv_pool_->attn_k_base(ai), np, 0, stream_);
-                const size_t bv = kv_pool_->bf16z_native_ovf_bytes(sq.block_table, kv_pool_->attn_v_base(ai), np, 0, stream_);
-                if (bk || bv) slog(LogLevel::Error, "bf16z ovf slot=%zu attn[%d] K=%zu V=%zu", s, ai, bk / entry_b, bv / entry_b);
-            }
-        }
+        // Clear flag first (never let diagnostics leave sticky err_flag set) and clamp np to block_table capacity.
         kv_pool_->clear_bf16z_err_flag(stream_);
+        const size_t entry_b = sizeof(KvPagePool::Bf16zNativeOvfHdr) + kernels::bf16z_raw_plane_bytes(m_.dims().hkv * m_.dims().hd);
+        try {
+            for (size_t s = 0; s < seqs_.size(); ++s) {
+                const auto &sq = *seqs_[s];
+                const int64_t bt_cap = static_cast<int64_t>(sq.block_table.size()) * kKvPageSize;
+                const int64_t np = std::min(bt_cap, std::max<int64_t>(sq.pos, sq.ensured_rows));
+                for (int ai = 0; ai < kv_pool_->spec().n_attn_layers; ++ai) {
+                    const size_t bk = kv_pool_->bf16z_native_ovf_bytes(sq.block_table, kv_pool_->attn_k_base(ai), np, 0, stream_);
+                    const size_t bv = kv_pool_->bf16z_native_ovf_bytes(sq.block_table, kv_pool_->attn_v_base(ai), np, 0, stream_);
+                    if (bk || bv) slog(LogLevel::Error, "bf16z ovf slot=%zu attn[%d] K=%zu V=%zu", s, ai, bk / entry_b, bv / entry_b);
+                }
+            }
+        } catch (...) {
+        }
         FAF_FAIL(tag, ": bf16z raw overflow slab exhausted (max_slots=",
                  kv_pool_->bf16z_overflow().max_slots, ")");
     }

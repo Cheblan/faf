@@ -753,6 +753,35 @@ void bf16z_cow_fixup_kernel(uint8_t *page_base, Bf16zCowArg arg, int64_t W, Bf16
 }
 }  // namespace
 
+__launch_bounds__(128) __global__
+void bf16z_release_page_planes_kernel(uint8_t *page_base, Bf16zCowArg arg, int n_planes, Bf16zOverflow ovf) {
+    const int i = threadIdx.x;
+    if (i >= n_planes) return;
+    auto *hdr = reinterpret_cast<Bf16zPageHdr *>(page_base + arg.off[i]);
+    if ((hdr->flags & 1u) != 0u && hdr->raw_slot >= 0) {
+        free_raw_slot(ovf, hdr->raw_slot);
+        hdr->raw_slot = -1;
+    }
+}
+
+void bf16z_release_page_planes(void *page_base, const uint32_t *plane_offsets, int n_planes,
+                               const Bf16zOverflow &ovf, hipStream_t stream) {
+    if (n_planes <= 0) return;
+    FAF_CHECK(page_base && plane_offsets && reinterpret_cast<uintptr_t>(page_base) % 16 == 0,
+              "bf16z_release_page_planes: bad args n_planes=", n_planes);
+    for (int off = 0; off < n_planes; off += kMaxBf16zCowPlanes) {
+        const int cnt = std::min(kMaxBf16zCowPlanes, n_planes - off);
+        Bf16zCowArg arg{};
+        for (int i = 0; i < cnt; ++i) {
+            FAF_CHECK((plane_offsets[off + i] % 16u) == 0u, "bf16z_release_page_planes: unaligned plane offset");
+            arg.off[i] = plane_offsets[off + i];
+        }
+        hipLaunchKernelGGL(bf16z_release_page_planes_kernel, dim3(1u), dim3(128u), 0, stream,
+                           static_cast<uint8_t *>(page_base), arg, cnt, ovf);
+        FAF_HIP_CHECK(hipGetLastError(), "bf16z_release_page_planes");
+    }
+}
+
 void bf16z_cow_fixup_page(void *page_base, const uint32_t *plane_offsets, int n_planes, int64_t W,
                           const Bf16zOverflow &ovf, hipStream_t stream) {
     if (n_planes <= 0) return;

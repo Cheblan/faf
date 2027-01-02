@@ -422,6 +422,9 @@ void bf16z_encode_paged_kv_batch(const Bf16zBatchRun *runs, int n_runs, void *k_
 constexpr int kMaxBf16zCowPlanes = 128;
 void bf16z_cow_fixup_page(void *page_base, const uint32_t *plane_offsets, int n_planes, int64_t W,
                           const Bf16zOverflow &ovf, hipStream_t stream);
+// Release any raw_slot >= 0 held across all listed planes of a single physical page (1 launch!).
+void bf16z_release_page_planes(void *page_base, const uint32_t *plane_offsets, int n_planes,
+                               const Bf16zOverflow &ovf, hipStream_t stream);
 
 // Expand rows [from, to) of a paged bf16z plane into a contiguous BF16 buffer [to - from, W]
 // (row stride dst_ts BF16 elems). Guaranteed 0-ULP byte-for-byte identical to the original BF16 inputs.

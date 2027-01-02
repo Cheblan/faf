@@ -922,7 +922,7 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
     FAF_CHECK(from >= 0 && from < n, "Mistral5Session::export_state: from=", from, ", expected 0..", n - 1);
     const size_t base_bytes = state_bytes(n, from);
     if (kv_bf16z_) {
-        kv_pool_->check_bf16z_overflow("Mistral5Session::export_state", st.copy_stream);
+        kv_pool_->check_bf16z_overflow("Mistral5Session::export_state", st.copy_stream, /*clear_on_err=*/false);
         FAF_CHECK(bytes >= base_bytes, "Mistral5Session::export_state: buffer ", bytes, " B < base ", base_bytes, " B");
     } else {
         FAF_CHECK(bytes == base_bytes, "Mistral5Session::export_state: buffer ", bytes, " B != expected ",
@@ -1101,6 +1101,7 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
     const size_t idx_row = static_cast<size_t>(dm.idx_dim) * e;
     uint8_t *cur = const_cast<uint8_t *>(in) + sizeof(Mistral5StateHeader);
 
+    try {
     for (size_t i = 0; i < st.gdp.size(); ++i) {
         host_copy_m5(cur, st.gdp[i].conv.get(), st.gdp[i].conv.size(), false, stream_, "GDP conv");
         host_copy_m5(cur, st.gdp[i].s.get(), st.gdp[i].s.size() * sizeof(float), false, stream_, "GDP s");
@@ -1174,6 +1175,11 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
         cur += sizeof(runtime::KvPagePool::Bf16zNativeFooter);
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Mistral5Session::import_state");
+    } catch (...) {
+        (void)hipStreamSynchronize(stream_);
+        reset(seq);
+        throw;
+    }
     FAF_CHECK(static_cast<size_t>(cur - in) == bytes, "Mistral5Session::import_state: read ", cur - in, " of ",
                 bytes, " bytes");
     st.pos = n;

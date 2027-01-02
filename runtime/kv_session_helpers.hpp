@@ -119,6 +119,7 @@ template <typename SeqState>
 void kv_truncate_rows(KvPagePool &pool, SeqState &sq, int64_t keep) {
     pool.truncate_pages(sq.block_table, keep);
     sq.synced_pages = std::min(sq.synced_pages, sq.block_table.size());
+    sq.ensured_rows = std::min<int64_t>(sq.ensured_rows, static_cast<int64_t>(sq.block_table.size()) * kKvPageSize);
 }
 
 }  // namespace faf::runtime
