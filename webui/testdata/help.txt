@@ -81,8 +81,8 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
       prompt cache checkpoints kept per conversation
   --prompt-cache-delta-max-tokens N [0, 16777216]  (default 65536)
       a turn is saved as a delta on the whole entry it extends while it adds at most this many tokens (and a quarter of the base); 0 = every entry whole
-  --kv-cache TEXT  (default bf16)
-      attention K/V cache: bf16 (default, lossless), bf16z (0-ULP lossless 12-bpw, ~76% of bf16 memory), or q8 (8 bits, layout c: ~56% of bf16 memory)
+  --kv-cache TEXT  (default bf16z)
+      attention K/V cache: bf16z (default, 0-ULP lossless 12-bpw, ~76% of bf16 memory), bf16 (lossless), or q8 (8 bits, layout c: ~56% of bf16 memory)
   --mtp on|off  (default on)
       MTP drafting
   --mtp-draft N [1, 15]  (default 7)

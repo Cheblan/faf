@@ -450,8 +450,8 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"prompt-cache-delta-max-tokens", K::Int, 0, 1 << 24, std::to_string(cache.delta_max_tokens),
          "a turn is saved as a delta on the whole entry it extends while it adds at most this many tokens (and a "
          "quarter of the base); 0 = every entry whole"},
-        {"kv-cache", K::Text, 0, 0, "bf16",
-         "attention K/V cache: bf16 (default, lossless), bf16z (0-ULP lossless 12-bpw, ~76% of bf16 memory), or q8 (8 bits, layout c: ~56% of bf16 memory)"},
+        {"kv-cache", K::Text, 0, 0, "bf16z",
+         "attention K/V cache: bf16z (default, 0-ULP lossless 12-bpw, ~76% of bf16 memory), bf16 (lossless), or q8 (8 bits, layout c: ~56% of bf16 memory)"},
         {"mtp", K::OnOff, 0, 0, "on", "MTP drafting"},
         // MTP defaults: chained drafts at margin 1.5 with mtp-vocab-filter, 7 drafts (reasons in
         // deploy/faf-server.conf).

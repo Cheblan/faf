@@ -208,7 +208,7 @@ function buildModel(memory, preview, idleSysBytes = 0) {
       if (Number.isFinite(m) && m >= 0) margin = m * GIB;
     }
 
-    const nextKvPrec = String(pEff['kv-cache'] ?? '').toLowerCase() || (isSameRunning ? liveEng.kv_cache : snap?.kv_cache) || 'bf16';
+    const nextKvPrec = String(pEff['kv-cache'] ?? '').toLowerCase() || (isSameRunning ? liveEng.kv_cache : snap?.kv_cache) || 'bf16z';
     const nextSlots = pEff['total-slots'] ?? (isSameRunning ? liveEng.slots : snap?.slots ?? profile?.slots) ?? 4;
     const nextCap = pEff['slot-capacity'] ?? (isSameRunning ? liveEng.capacity : snap?.capacity ?? profile?.capacity) ?? 262144;
     const nextTotalCap = pEff['total-capacity'] ?? (isSameRunning ? liveEng.total_capacity : snap?.total_capacity ?? profile?.total_capacity) ?? 0;

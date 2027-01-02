@@ -105,7 +105,7 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 | `total-slots` | `Int` | `1` to `16` | `4` | Number of concurrent sessions sharing the KV pool. |
 | `slot-capacity`<br>*(deprecated alias: `capacity`)* | `Int` | `4096` to `1048576` | `262144` | Context capacity per slot in tokens (256K tokens per active slot). |
 | `total-capacity` | `Int` | `0` to `16777216` | `1048576` | Global physical capacity ceiling across all slots (4 slots x 262,144 = 1,048,576 tokens). `0` = unconstrained by a global ceiling. |
-| `kv-cache` | `Text` | `bf16`, `q8` | `bf16` | KV cache format: `bf16` (lossless) or `q8` (~56% of BF16's KV memory with negligible perplexity difference). |
+| `kv-cache` | `Text` | `bf16z`, `bf16`, `q8` | `bf16z` | KV cache format: `bf16z` (default, 0-ULP lossless 12-bpw, ~76% of BF16 memory), `bf16` (uncompressed lossless), or `q8` (~56% of BF16 memory, lossy). |
 | `rope-yarn-factor` | `Number` | `1.0` to `8.0` | `1` | Context extension multiplier using YaRN: positions = 262,144 x factor. `1` uses trained RoPE without scaling. |
 
 ---
@@ -125,7 +125,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 
 ### 2.5 Compute Precision (Retired Options)
 
-**`gdn-precision`, `attention-precision`, and `gdp-precision` have been removed.** All model families now unconditionally run exact compute paths (scaled `FP16 hi+lo` GDN Option 1B, `bf16x2` attention `P_hi + P_lo`, and exact FP32 GDP scan). Passing any of these legacy keys in a config file or on the CLI logs a startup warning and is ignored. The default KV cache format is `kv-cache = bf16` (`q8` remains an explicit opt-in).
+**`gdn-precision`, `attention-precision`, and `gdp-precision` have been removed.** All model families now unconditionally run exact compute paths (scaled `FP16 hi+lo` GDN Option 1B, `bf16x2` attention `P_hi + P_lo`, and exact FP32 GDP scan). Passing any of these legacy keys in a config file or on the CLI logs a startup warning and is ignored. The default KV cache format is `kv-cache = bf16z` (`bf16` uncompressed lossless and `q8` lossy remain explicit opt-ins).
 
 ---
 
@@ -286,7 +286,7 @@ chunk-shared = 256
 prefill-yield = 2
 
 # --- K/V cache ---
-kv-cache = bf16
+kv-cache = bf16z
 
 # --- MTP drafting ---
 mtp = on
@@ -370,7 +370,7 @@ chunk-shared = 256
 prefill-yield = 2
 
 # --- K/V cache ---
-kv-cache = bf16
+kv-cache = bf16z
 
 # --- MTP drafting ---
 mtp = on
@@ -452,7 +452,7 @@ chunk-shared = 256
 prefill-yield = 2
 
 # --- K/V cache ---
-kv-cache = bf16
+kv-cache = bf16z
 
 # --- Vision ---
 vision = /models/NemoChonk-Nano-95B-A7B-Preview-faf/vision.faf
