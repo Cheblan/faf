@@ -1999,8 +1999,9 @@ void wmma_attention_launch(bool gather, const void *q, const void *gate, const K
     with_reader<uint16_t, true>(kv, s.Hk * kD, [&](auto rd) {
         using R = decltype(rd);
         // 2-token cooperative packing for G=8 (Qwen 4) and 4-token packing for G=12 (Qwen 3.8)
-        // on both staged KV8 and plain BF16, gathered or dense!
-        if constexpr (R::kStaged || (!R::kKF16 && !kIsBf16z<R>)) {
+        // on staged KV8, plain BF16, and inline bf16z (all share kv.resolve() + load_tile_resolved()),
+        // preserving exact kernel-for-kernel 0-ULP parity with BF16 at all context lengths!
+        if constexpr (R::kStaged || !R::kKF16) {
             if (splits == 1 && s.T >= 32 && (s.Hq / s.Hk) == 8) {
                 const dim3 g2(1u, (unsigned)s.Hk, (unsigned)((s.T + 1) / 2));
                 if (gather) {

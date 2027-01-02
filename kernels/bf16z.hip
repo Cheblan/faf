@@ -732,7 +732,7 @@ void bf16z_cow_fixup_kernel(uint8_t *page_base, Bf16zCowArg arg, int64_t W, Bf16
     __shared__ int32_t s_old;
     __shared__ int32_t s_new;
     if (threadIdx.x == 0) {
-        const int32_t old_slot = hdr->raw_slot;
+        const int32_t old_slot = ((hdr->flags & 1u) != 0u) ? hdr->raw_slot : -1;
         s_old = old_slot;
         if (old_slot >= 0) {
             const int32_t new_slot = alloc_raw_slot(ovf);
@@ -966,23 +966,20 @@ void bf16z_reader_probe_kernel(Bf16zView zv, int64_t n_rows, uint16_t *k_out, ui
     if (row >= n_rows) return;
     const Bf16zReader rd(zv);
     const int32_t resolved = rd.resolve(static_cast<int32_t>(row));
-    const uint32_t col_k = static_cast<uint32_t>(threadIdx.x * 32);
-    if (col_k + 32u <= static_cast<uint32_t>(zv.W)) {
+    const uint32_t W = static_cast<uint32_t>(zv.W);
+    for (uint32_t col_k = static_cast<uint32_t>(threadIdx.x * 32); col_k + 32u <= W;
+         col_k += static_cast<uint32_t>(blockDim.x * 32)) {
         uint4 kk[4];
         rd.template load_k_resolved<4>(resolved, col_k, kk);
         uint4 *dst = reinterpret_cast<uint4 *>(k_out + row * zv.W + col_k);
         #pragma unroll
         for (int i = 0; i < 4; ++i) dst[i] = kk[i];
     }
-    const uint32_t col_v = static_cast<uint32_t>(threadIdx.x * 8);
-    if (threadIdx.x < 4) {
-        for (uint32_t base = 0u; base < static_cast<uint32_t>(zv.W); base += 64u) {
-            uint4 vv[2];
-            rd.template load_v_resolved<2>(resolved, base + col_v, true, vv);
-            uint4 *dst0 = reinterpret_cast<uint4 *>(v_out + row * zv.W + base + col_v);
-            dst0[0] = vv[0];
-            dst0[4] = vv[1];
-        }
+    for (uint32_t col_v = static_cast<uint32_t>(threadIdx.x * 8); col_v + 8u <= W;
+         col_v += static_cast<uint32_t>(blockDim.x * 8)) {
+        uint4 vv[1];
+        rd.template load_v_resolved<1>(resolved, col_v, true, vv);
+        *reinterpret_cast<uint4 *>(v_out + row * zv.W + col_v) = vv[0];
     }
 }
 }  // namespace

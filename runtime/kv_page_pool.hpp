@@ -35,6 +35,7 @@ struct KvPoolSpec {
     int64_t qsa_d = 0;        // indexer head dim (multiple of 8)
     int64_t qsa_keys_per_page = kKvPageQsaBlocks;  // 64 for 4-tok blocks (qwen4), 256 for per-token (mistral5)
     bool has_mtp = false;
+    bool mtp_bf16z = true;    // compress MTP K/V when kv_bf16z is on (off on qwen4exp whose MTP K has exp=133 outliers)
     int64_t mtp_W = 0;        // Hk * D for MTP layer
     bool mtp_has_qsa = false;
     int64_t mtp_qsa_d = 0;
@@ -139,11 +140,16 @@ public:
     void import_bf16z_kv_native(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t n, int64_t from,
                                 hipStream_t stream, const char *what) const;
     void import_bf16z_native_ovf(const std::vector<int32_t> &bt, uint8_t *base, uint32_t page_idx,
-                                 const uint8_t *raw_bf16, hipStream_t stream, const char *what) const;
+                                 int64_t n, int64_t from, const uint8_t *raw_bf16, hipStream_t stream,
+                                 const char *what) const;
+    // Helper matching bf16z_native_bytes split: returns full-page range [p_first, p_last) fully inside [from, n).
+    static void bf16z_full_page_range(int64_t from, int64_t n, int64_t &p_first, int64_t &p_last);
     kernels::Bf16zOverflow bf16z_overflow() const { return bf16z_ovf_; }
     size_t bf16z_overflow_bytes() const { return bf16z_raw_slab_.size() * sizeof(uint16_t); }
-    // Reads bf16z_err_flag_ back on `stream` (no-op when !spec_.kv_bf16z). Throws if the overflow slab exhausted.
+    // Reads bf16z_err_flag_ back on `stream` (no-op when !spec_.kv_bf16z). Clears the flag before throwing so one
+    // overflow failure never bricks subsequent requests on other slots.
     void check_bf16z_overflow(const char *what, hipStream_t stream = nullptr) const;
+    void clear_bf16z_err_flag(hipStream_t stream = nullptr) const;
     // Resets bf16z overflow allocator & error flag (and zeroes slab headers). ONLY call when all slots are reset/idle!
     void reset_bf16z_overflow(hipStream_t stream = nullptr);
     void copy_block_keys(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t b0, int64_t b1,
@@ -207,6 +213,7 @@ private:
     std::unordered_map<uint64_t, std::vector<int32_t>> prefix_map_;
 
     void lru_push_back_locked(int32_t pid);
+    void lru_push_front_locked(int32_t pid);
     void lru_remove_locked(int32_t pid);
     int32_t lru_pop_front_locked();
     void invalidate_page_locked(int32_t pid);

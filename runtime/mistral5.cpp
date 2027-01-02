@@ -922,6 +922,7 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
     FAF_CHECK(from >= 0 && from < n, "Mistral5Session::export_state: from=", from, ", expected 0..", n - 1);
     const size_t base_bytes = state_bytes(n, from);
     if (kv_bf16z_) {
+        kv_pool_->check_bf16z_overflow("Mistral5Session::export_state", st.copy_stream);
         FAF_CHECK(bytes >= base_bytes, "Mistral5Session::export_state: buffer ", bytes, " B < base ", base_bytes, " B");
     } else {
         FAF_CHECK(bytes == base_bytes, "Mistral5Session::export_state: buffer ", bytes, " B != expected ",
@@ -1052,6 +1053,33 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
         FAF_CHECK(bytes == base_bytes + static_cast<size_t>(bf16z_n_ovf) * entry_b,
                     "Mistral5Session::import_state: bf16z size mismatch (", bytes, " vs ",
                     base_bytes + static_cast<size_t>(bf16z_n_ovf) * entry_b, ")");
+        // Pre-validate every overflow header (plane_id, plane-specific full-page range, no duplicates).
+        const uint32_t n_dsa_u = static_cast<uint32_t>(model_.dims().n_dsa);
+        int64_t tp_first = 0, tp_last = 0, mp_first = 0, mp_last = 0;
+        runtime::KvPagePool::bf16z_full_page_range(from, n, tp_first, tp_last);
+        if (use_mtp_) {
+            const int64_t m_from = (from > 0) ? (from - 1) : 0;
+            const int64_t m_to = (n > 0) ? (n - 1) : 0;
+            runtime::KvPagePool::bf16z_full_page_range(m_from, m_to, mp_first, mp_last);
+        }
+        std::vector<uint64_t> seen;
+        seen.reserve(bf16z_n_ovf);
+        const uint8_t *ovf_scan = in + base_bytes - sizeof(runtime::KvPagePool::Bf16zNativeFooter);
+        for (uint32_t i = 0; i < bf16z_n_ovf; ++i) {
+            runtime::KvPagePool::Bf16zNativeOvfHdr oh{};
+            std::memcpy(&oh, ovf_scan + static_cast<size_t>(i) * entry_b, sizeof(oh));
+            const bool is_trunk = oh.plane_id < n_dsa_u * 2u;
+            const bool is_mtp = use_mtp_ && (oh.plane_id == n_dsa_u * 2u || oh.plane_id == n_dsa_u * 2u + 1u);
+            FAF_CHECK(is_trunk || is_mtp, "Mistral5Session::import_state: invalid bf16z ovf plane_id=", oh.plane_id);
+            const int64_t pf = is_trunk ? tp_first : mp_first;
+            const int64_t pl = is_trunk ? tp_last : mp_last;
+            FAF_CHECK(static_cast<int64_t>(oh.page_idx) >= pf && static_cast<int64_t>(oh.page_idx) < pl,
+                      "Mistral5Session::import_state: bf16z ovf page_idx=", oh.page_idx, " outside [", pf, ", ", pl, ")");
+            seen.push_back((static_cast<uint64_t>(oh.plane_id) << 32) | oh.page_idx);
+        }
+        std::sort(seen.begin(), seen.end());
+        FAF_CHECK(std::adjacent_find(seen.begin(), seen.end()) == seen.end(),
+                  "Mistral5Session::import_state: duplicate bf16z ovf (plane_id, page_idx)");
     } else {
         FAF_CHECK(bytes == base_bytes, "Mistral5Session::import_state: ", bytes, " B != expected ",
                     base_bytes, " B");
@@ -1124,17 +1152,22 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
             std::memcpy(&oh, cur, sizeof(oh));
             cur += sizeof(oh);
             uint8_t *plane_base = nullptr;
+            int64_t oh_n = n, oh_from = from;
             if (oh.plane_id < n_dsa_u * 2u) {
                 const int di = static_cast<int>(oh.plane_id / 2u);
                 plane_base = (oh.plane_id & 1u) ? kv_pool_->attn_v_base(di) : kv_pool_->attn_k_base(di);
             } else if (use_mtp_ && oh.plane_id == n_dsa_u * 2u) {
                 plane_base = kv_pool_->mtp_k_base();
+                oh_from = (from > 0) ? (from - 1) : 0;
+                oh_n = (n > 0) ? (n - 1) : 0;
             } else if (use_mtp_ && oh.plane_id == n_dsa_u * 2u + 1u) {
                 plane_base = kv_pool_->mtp_v_base();
+                oh_from = (from > 0) ? (from - 1) : 0;
+                oh_n = (n > 0) ? (n - 1) : 0;
             } else {
                 FAF_FAIL("Mistral5Session::import_state: invalid bf16z ovf plane_id=", oh.plane_id);
             }
-            kv_pool_->import_bf16z_native_ovf(st.block_table, plane_base, oh.page_idx, cur, stream_,
+            kv_pool_->import_bf16z_native_ovf(st.block_table, plane_base, oh.page_idx, oh_n, oh_from, cur, stream_,
                                               "bf16z native ovf");
             cur += raw_b;
         }
@@ -1611,8 +1644,17 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
                 dsa_mqa_attention(q, sk, sv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk, attn_scale,
                                   act, stream_, sws, nullptr, 0, attn_precision_);
             } else {
-                dsa_mqa_attention_bf16z(q, zv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk, attn_scale,
-                                        act, stream_);
+                // Rare >256K prefill fallback: expand into a transient buffer so we still execute the exact same
+                // dsa_mqa_attention (WMMA v2 / split) kernel as --kv-cache bf16 for 100.000% 0-ULP parity.
+                const size_t plane_b = static_cast<size_t>((pos0 + T) * kv_dim) * elem_bytes_;
+                DeviceBuffer<uint8_t> tmp_kv(2 * plane_b, "bf16z >256K stage");
+                uint8_t *sk = tmp_kv.get();
+                uint8_t *sv = sk + plane_b;
+                bf16z_expand_paged_plane(zv.k_base, page_stride, bt, kv_dim, 0, pos0 + T, sk, kv_dim, ovf, stream_);
+                bf16z_expand_paged_plane(zv.v_base, page_stride, bt, kv_dim, 0, pos0 + T, sv, kv_dim, ovf, stream_);
+                dsa_mqa_attention(q, sk, sv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk, attn_scale,
+                                  act, stream_, sws, nullptr, 0, attn_precision_);
+                FAF_HIP_CHECK(hipStreamSynchronize(stream_), "bf16z >256K stage sync");
             }
         }
     } else {
@@ -2604,7 +2646,10 @@ void Mistral5Session::keep_verify_batch(std::span<const KeepRun> runs) {
         if (r.drop) drop_verify(r.seq);
         else resolve_verify(seqs_[r.seq], r.rows);
     }
-    if (use_mtp_) catch_up_mtp(runs);
+    if (use_mtp_) {
+        catch_up_mtp(runs);
+        if (kv_bf16z_) kv_pool_->check_bf16z_overflow("Mistral5Session::keep_verify_batch", stream_);
+    }
     for (const auto &r : runs) {
         auto &st = seqs_[r.seq];
         // Keep the predecessor in place through catch-up. Dropped runs never touched last_h.
@@ -3194,8 +3239,11 @@ void Mistral5Session::sync_and_check(const char *what) {
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "forward sync");
     VerifyProfiler::instance().finish_after_sync();
-    FAF_CHECK(bf16z_err_host == 0u, what, ": bf16z raw overflow slab exhausted (max_slots=",
-              kv_pool_->bf16z_overflow().max_slots, ")");
+    if (bf16z_err_host != 0u) {
+        kv_pool_->clear_bf16z_err_flag(stream_);
+        FAF_FAIL(what, ": bf16z raw overflow slab exhausted (max_slots=",
+                 kv_pool_->bf16z_overflow().max_slots, ")");
+    }
     report_embedding_error(err_host, dm.vocab);
     for (int d = 0; kv_q8_ && d < dm.n_dsa; ++d) {
         report_kv8_error(kv8_err_host.data() + static_cast<size_t>(d) * 3, what);
@@ -3360,6 +3408,7 @@ std::vector<float> Mistral5Session::forward_mtp(int32_t token_id, int64_t step, 
     FAF_HIP_CHECK(hipMemcpyAsync(&err_host, emb_err_.get(), sizeof(err_host), hipMemcpyDeviceToHost, stream_),
                     "emb_err d2h");
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "forward_mtp sync");
+    if (kv_bf16z_) kv_pool_->check_bf16z_overflow("Mistral5Session::forward_mtp", stream_);
     report_embedding_error(err_host, dm.vocab);
     return out_logits;
 }
@@ -3449,6 +3498,7 @@ void Mistral5Session::pick_mtp_batch(std::span<const MtpDraftRun> runs, std::spa
                                        hipMemcpyDeviceToHost, stream_), "MTP candidates");
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "MTP batch sync");
+    if (kv_bf16z_) kv_pool_->check_bf16z_overflow("Mistral5Session::pick_mtp_batch", stream_);
     const auto &map = model_.compact_to_vocab();
     auto token = [&](int32_t id) {
         return !two_stage && id >= 0 && static_cast<size_t>(id) < map.size() ? map[id] : id;

@@ -108,7 +108,7 @@ function kvPageBytes(arch, kvPrec, useMtp = true) {
   const bkSz = sp.qsaKeysPerPage * sp.qsaD * e;
   for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + bkSz;
   if (useMtp) {
-    const mtpKvSz = bf16z ? bf16zPlaneBytes(sp.W) : KV_PAGE_SIZE * sp.W * e;
+    const mtpKvSz = bf16z && arch !== 'qwen4exp' ? bf16zPlaneBytes(sp.W) : KV_PAGE_SIZE * sp.W * e;
     cur = align256(cur) + mtpKvSz;
     cur = align256(cur) + mtpKvSz;
     cur = align256(cur) + bkSz;
@@ -116,12 +116,24 @@ function kvPageBytes(arch, kvPrec, useMtp = true) {
   return align256(cur);
 }
 
+function bf16zExtraBytes(arch, pages, useMtp = true) {
+  const sp = ARCH_SPECS[arch];
+  if (!sp || pages <= 0) return 0;
+  const planes = sp.nAttn * 2 + (useMtp && arch !== 'qwen4exp' ? 2 : 0);
+  const maxSlots = Math.max(16, Math.ceil((pages * planes) / 64));
+  const rawSlab = maxSlots * KV_PAGE_SIZE * sp.W * 2;
+  const stageRows = arch === 'mistral5' ? 262144 : 65536;
+  const stageBuf = 2 * stageRows * sp.W * 2;
+  return rawSlab + stageBuf;
+}
+
 function estimateKvBytes(arch, kvPrec, poolTokens, slots, useMtp = true) {
   const sp = ARCH_SPECS[arch];
   if (!sp || poolTokens <= 0) return 0;
   const pages = Math.ceil(poolTokens / KV_PAGE_SIZE);
   const slotCount = Math.max(1, Number(slots) || 1);
-  return pages * kvPageBytes(arch, kvPrec, useMtp) + slotCount * sp.fixedPerSlot;
+  const extra = String(kvPrec || '').toLowerCase() === 'bf16z' ? bf16zExtraBytes(arch, pages, useMtp) : 0;
+  return pages * kvPageBytes(arch, kvPrec, useMtp) + extra + slotCount * sp.fixedPerSlot;
 }
 
 function scaleKvBytes(baseKv, arch, prevKvPrec, nextKvPrec, prevPool, nextPool, prevMtp = true, nextMtp = true) {
@@ -132,8 +144,8 @@ function scaleKvBytes(baseKv, arch, prevKvPrec, nextKvPrec, prevPool, nextPool, 
   if (pPrev > 0 && pNext > 0 && pPrev !== pNext) {
     est *= pNext / pPrev;
   } else if (prevKvPrec && nextKvPrec && prevKvPrec !== nextKvPrec) {
-    if (prevKvPrec === 'bf16' && nextKvPrec === 'q8') est *= 0.62;
-    else if (prevKvPrec === 'q8' && nextKvPrec === 'bf16') est /= 0.62;
+    const ratio = (k) => (k === 'q8' ? 0.62 : k === 'bf16z' ? 0.78 : 1.0);
+    est *= ratio(String(nextKvPrec).toLowerCase()) / ratio(String(prevKvPrec).toLowerCase());
   }
   if (prevPool > 0 && nextPool > 0 && prevPool !== nextPool) {
     est *= nextPool / prevPool;

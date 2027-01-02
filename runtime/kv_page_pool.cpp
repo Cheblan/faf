@@ -113,9 +113,10 @@ PoolLayout compute_layout(const KvPoolSpec &spec) {
     }
 
     if (spec.has_mtp) {
-        const size_t mtp_kv_sz = spec.kv_bf16z ? kernels::bf16z_plane_bytes(spec.mtp_W)
+        const bool use_mtp_bf16z = spec.kv_bf16z && spec.mtp_bf16z;
+        const size_t mtp_kv_sz = use_mtp_bf16z ? kernels::bf16z_plane_bytes(spec.mtp_W)
                                                : (size_t)kKvPageSize * (size_t)spec.mtp_W * e;
-        if (spec.kv_bf16z) {
+        if (use_mtp_bf16z) {
             FAF_CHECK(spec.mtp_W == spec.W, "KvPagePool: bf16z requires mtp_W == W (", spec.mtp_W, " vs ", spec.W, ")");
         }
         cur = align_up(cur);
@@ -160,13 +161,14 @@ KvPagePool::KvPagePool(const KvPoolSpec &spec, int64_t pool_capacity_tokens, boo
 
     const size_t bytes = (size_t)total_pages_ * page_bytes_;
     slab_ = DeviceBuffer<uint8_t>(bytes, "kv_page_pool");
-    if (precommit && bytes > 0) {
-        FAF_HIP_CHECK(hipMemset(slab_.get(), 0, bytes), "KvPagePool: precommit");
+    if ((precommit || spec_.kv_bf16z) && bytes > 0) {
+        // bf16z headers MUST start zeroed even when precommit == false so first do_init never frees random raw_slots.
+        FAF_HIP_CHECK(hipMemset(slab_.get(), 0, bytes), "KvPagePool: precommit/zero bf16z slab");
     }
     if (spec_.kv_bf16z) {
         // Reserve a small raw-BF16 overflow slab (~1/64 of logical planes, floor 16) so even rare
         // escape-heavy or adversarial pages remain 100.000% 0-ULP lossless.
-        const int64_t total_planes = total_pages_ * ((int64_t)spec_.n_attn_layers * 2 + (spec_.has_mtp ? 2 : 0));
+        const int64_t total_planes = total_pages_ * ((int64_t)spec_.n_attn_layers * 2 + (spec_.has_mtp && spec_.mtp_bf16z ? 2 : 0));
         const int32_t max_slots = static_cast<int32_t>(std::max<int64_t>(16, (total_planes + 63) / 64));
         const size_t raw_elems = static_cast<size_t>(max_slots) * static_cast<size_t>(kKvPageSize * spec_.W);
         bf16z_raw_slab_ = DeviceBuffer<uint16_t>(raw_elems, "bf16z raw overflow");
@@ -226,6 +228,17 @@ void KvPagePool::lru_push_back_locked(int32_t pid) {
     if (lru_tail_ >= 0) lru_next_[(size_t)lru_tail_] = pid;
     else lru_head_ = pid;
     lru_tail_ = pid;
+    in_lru_[(size_t)pid] = 1;
+    ++lru_size_;
+}
+
+void KvPagePool::lru_push_front_locked(int32_t pid) {
+    if (in_lru_[(size_t)pid]) return;
+    lru_prev_[(size_t)pid] = -1;
+    lru_next_[(size_t)pid] = lru_head_;
+    if (lru_head_ >= 0) lru_prev_[(size_t)lru_head_] = pid;
+    else lru_tail_ = pid;
+    lru_head_ = pid;
     in_lru_[(size_t)pid] = 1;
     ++lru_size_;
 }
@@ -326,7 +339,8 @@ void KvPagePool::truncate_pages(std::vector<int32_t> &block_table, int64_t keep_
         FAF_CHECK(pid >= 0 && pid < total_pages_, "KvPagePool::truncate_pages: invalid pid ", pid);
         FAF_CHECK(refcount_[(size_t)pid] > 0, "KvPagePool::truncate_pages: pid ", pid, " already has refcount 0");
         if (--refcount_[(size_t)pid] == 0) {
-            lru_push_back_locked(pid);
+            if (spec_.kv_bf16z && chain_hash_[(size_t)pid] == 0) lru_push_front_locked(pid);
+            else lru_push_back_locked(pid);
         }
     }
 }
@@ -343,7 +357,8 @@ void KvPagePool::release_page(int32_t pid) {
     FAF_CHECK(pid >= 0 && pid < total_pages_, "KvPagePool::release_page: invalid pid ", pid);
     FAF_CHECK(refcount_[(size_t)pid] > 0, "KvPagePool::release_page: pid ", pid, " already has refcount 0");
     if (--refcount_[(size_t)pid] == 0) {
-        lru_push_back_locked(pid);
+        if (spec_.kv_bf16z && chain_hash_[(size_t)pid] == 0) lru_push_front_locked(pid);
+        else lru_push_back_locked(pid);
     }
 }
 
@@ -473,10 +488,10 @@ bool KvPagePool::ensure_private_page(std::vector<int32_t> &block_table, size_t p
                     "KvPagePool::ensure_private_page: D2D copy");
     if (spec_.kv_bf16z) {
         std::vector<uint32_t> offs;
-        offs.reserve(attn_k_off_.size() + attn_v_off_.size() + (spec_.has_mtp ? 2u : 0u));
+        offs.reserve(attn_k_off_.size() + attn_v_off_.size() + (spec_.has_mtp && spec_.mtp_bf16z ? 2u : 0u));
         for (size_t off : attn_k_off_) offs.push_back(static_cast<uint32_t>(off));
         for (size_t off : attn_v_off_) offs.push_back(static_cast<uint32_t>(off));
-        if (spec_.has_mtp) {
+        if (spec_.has_mtp && spec_.mtp_bf16z) {
             offs.push_back(static_cast<uint32_t>(mtp_k_off_));
             offs.push_back(static_cast<uint32_t>(mtp_v_off_));
         }
@@ -490,6 +505,14 @@ bool KvPagePool::ensure_private_page(std::vector<int32_t> &block_table, size_t p
                       "KvPagePool::ensure_private_page: bf16z err d2h");
         FAF_HIP_CHECK(hipStreamSynchronize(stream), "KvPagePool::ensure_private_page: sync");
         if (err != 0u) {
+            // Reclaim any raw_slots allocated on planes 0..k-1 before rolling back new_pid, and clear sticky err_flag.
+            for (size_t off : offs) {
+                kernels::bf16z_release_page_raw_slots(slab_.get() + off, (int64_t)page_bytes_, nullptr,
+                                                      new_pid, new_pid + 1, bf16z_ovf_, stream);
+            }
+            FAF_HIP_CHECK(hipMemsetAsync(bf16z_err_flag_.get(), 0, sizeof(uint32_t), stream),
+                          "KvPagePool::ensure_private_page: clear bf16z err");
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "KvPagePool::ensure_private_page: rollback sync");
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 block_table[page_idx] = old_pid;
@@ -621,13 +644,23 @@ void KvPagePool::copy_plain_kv(const std::vector<int32_t> &bt, uint8_t *base, ui
     copy_spans(spans, cur, to_host, stream);
 }
 
+void KvPagePool::clear_bf16z_err_flag(hipStream_t stream) const {
+    if (!spec_.kv_bf16z) return;
+    FAF_HIP_CHECK(hipMemsetAsync(bf16z_err_flag_.get(), 0, sizeof(uint32_t), stream),
+                  "KvPagePool::clear_bf16z_err_flag");
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "KvPagePool::clear_bf16z_err_flag sync");
+}
+
 void KvPagePool::check_bf16z_overflow(const char *what, hipStream_t stream) const {
     if (!spec_.kv_bf16z) return;
     uint32_t err = 0u;
     FAF_HIP_CHECK(hipMemcpyAsync(&err, bf16z_err_flag_.get(), sizeof(uint32_t), hipMemcpyDeviceToHost, stream),
                   what, ": bf16z err d2h");
     FAF_HIP_CHECK(hipStreamSynchronize(stream), what, ": bf16z err sync");
-    FAF_CHECK(err == 0u, what, ": bf16z raw overflow slab exhausted (max_slots=", bf16z_ovf_.max_slots, ")");
+    if (err != 0u) {
+        clear_bf16z_err_flag(stream);
+        FAF_FAIL(what, ": bf16z raw overflow slab exhausted (max_slots=", bf16z_ovf_.max_slots, ")");
+    }
 }
 
 void KvPagePool::reset_bf16z_overflow(hipStream_t stream) {
@@ -697,8 +730,10 @@ void KvPagePool::copy_bf16z_kv(const std::vector<int32_t> &bt, uint8_t *base, ui
                                          stream),
                           "KvPagePool::copy_bf16z_kv err d2h: ", what);
             FAF_HIP_CHECK(hipStreamSynchronize(stream), "KvPagePool::copy_bf16z_kv err sync: ", what);
-            FAF_CHECK(*err_host == 0u, "KvPagePool::copy_bf16z_kv: bf16z raw overflow slab exhausted during import of ",
-                      what);
+            if (*err_host != 0u) {
+                clear_bf16z_err_flag(stream);
+                FAF_FAIL("KvPagePool::copy_bf16z_kv: bf16z raw overflow slab exhausted during import of ", what);
+            }
         }
     } catch (...) {
         (void)hipStreamSynchronize(stream);
@@ -737,6 +772,31 @@ size_t KvPagePool::bf16z_native_bytes(int64_t W, int64_t n, int64_t from) {
            static_cast<size_t>(n - tail_start) * row_bytes;
 }
 
+void KvPagePool::bf16z_full_page_range(int64_t from, int64_t n, int64_t &p_first, int64_t &p_last) {
+    int64_t head_end = 0, tail_start = 0;
+    bf16z_split_range(from, n, p_first, p_last, head_end, tail_start);
+}
+
+namespace {
+void validate_bf16z_native_page(const uint8_t *pg, int64_t W, const char *what) {
+    const auto *hdr = reinterpret_cast<const kernels::Bf16zPageHdr *>(pg);
+    FAF_CHECK(hdr->raw_slot == -1, what, ": verbatim bf16z page has raw_slot=", hdr->raw_slot, " (expected -1)");
+    FAF_CHECK(hdr->e_base <= 255u, what, ": invalid e_base=", hdr->e_base);
+    FAF_CHECK(hdr->n_esc <= static_cast<uint32_t>(kernels::kBf16zMaxEsc), what, ": invalid n_esc=", hdr->n_esc);
+    FAF_CHECK((hdr->flags & ~1u) == 0u, what, ": invalid flags=", hdr->flags);
+    const auto *row_esc = reinterpret_cast<const uint64_t *>(pg + kernels::bf16z_row_esc_offset(W));
+    for (int64_t r = 0; r < kernels::kBf16zPageRows; ++r) {
+        const uint64_t re = row_esc[r];
+        if ((re & 1ull) != 0ull) {
+            const uint32_t off = static_cast<uint32_t>((re >> 8) & 0xFFFFull);
+            const uint32_t cnt = static_cast<uint32_t>((re >> 24) & 0xFFFFull);
+            FAF_CHECK(off + cnt <= static_cast<uint32_t>(kernels::kBf16zMaxEsc), what,
+                      ": row_esc slice out of bounds off=", off, " cnt=", cnt, " at row ", r);
+        }
+    }
+}
+}  // namespace
+
 size_t KvPagePool::bf16z_native_ovf_bytes(const std::vector<int32_t> &bt, uint8_t *base, int64_t n, int64_t from,
                                           hipStream_t stream) const {
     if (!spec_.kv_bf16z || n <= from) return 0;
@@ -745,23 +805,30 @@ size_t KvPagePool::bf16z_native_ovf_bytes(const std::vector<int32_t> &bt, uint8_
     const int64_t n_full = p_last - p_first;
     if (n_full <= 0) return 0;
     FAF_CHECK((int64_t)bt.size() >= p_last, "KvPagePool::bf16z_native_ovf_bytes: block_table too small");
+    FAF_CHECK(p_last <= total_pages_, "KvPagePool::bf16z_native_ovf_bytes: p_last ", p_last, " > total_pages ",
+              total_pages_);
     Staging &st = export_;
     std::lock_guard<std::mutex> lock(st.mu);
-    std::memcpy(st.bf16z_bt_host.get(), bt.data(), static_cast<size_t>(p_last) * sizeof(int32_t));
-    FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt.get(), st.bf16z_bt_host.get(),
-                                 static_cast<size_t>(p_last) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
-                  "bf16z_native_ovf_bytes bt");
-    kernels::bf16z_read_page_raw_slots(base, (int64_t)page_bytes_, st.bf16z_bt.get(), p_first, p_last,
-                                       st.bf16z_slots.get(), stream);
-    FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt_host.get(), st.bf16z_slots.get(),
-                                 static_cast<size_t>(n_full) * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
-                  "bf16z_native_ovf_bytes d2h");
-    FAF_HIP_CHECK(hipStreamSynchronize(stream), "bf16z_native_ovf_bytes sync");
-    const auto *slots = static_cast<const int32_t *>(st.bf16z_bt_host.get());
     size_t extra = 0;
-    const size_t entry_bytes = sizeof(Bf16zNativeOvfHdr) + kernels::bf16z_raw_plane_bytes(spec_.W);
-    for (int64_t i = 0; i < n_full; ++i) {
-        if (slots[i] >= 0) extra += entry_bytes;
+    try {
+        std::memcpy(st.bf16z_bt_host.get(), bt.data(), static_cast<size_t>(p_last) * sizeof(int32_t));
+        FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt.get(), st.bf16z_bt_host.get(),
+                                     static_cast<size_t>(p_last) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+                      "bf16z_native_ovf_bytes bt");
+        kernels::bf16z_read_page_raw_slots(base, (int64_t)page_bytes_, st.bf16z_bt.get(), p_first, p_last,
+                                           st.bf16z_slots.get(), stream);
+        FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt_host.get(), st.bf16z_slots.get(),
+                                     static_cast<size_t>(n_full) * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
+                      "bf16z_native_ovf_bytes d2h");
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "bf16z_native_ovf_bytes sync");
+        const auto *slots = static_cast<const int32_t *>(st.bf16z_bt_host.get());
+        const size_t entry_bytes = sizeof(Bf16zNativeOvfHdr) + kernels::bf16z_raw_plane_bytes(spec_.W);
+        for (int64_t i = 0; i < n_full; ++i) {
+            if (slots[i] >= 0) extra += entry_bytes;
+        }
+    } catch (...) {
+        (void)hipStreamSynchronize(stream);
+        throw;
     }
     return extra;
 }
@@ -780,6 +847,8 @@ void KvPagePool::export_bf16z_kv_native(
     const int64_t n_full = p_last - p_first;
     if (n_full > 0) {
         FAF_CHECK((int64_t)bt.size() >= p_last, "KvPagePool::export_bf16z_kv_native: block_table too small");
+        FAF_CHECK(p_last <= total_pages_, "KvPagePool::export_bf16z_kv_native: p_last ", p_last, " > total_pages ",
+                  total_pages_);
         const size_t plane_sz = kernels::bf16z_plane_bytes(spec_.W);
         std::vector<Span> spans;
         spans.reserve(static_cast<size_t>(n_full));
@@ -793,17 +862,22 @@ void KvPagePool::export_bf16z_kv_native(
         {
             Staging &st = export_;
             std::lock_guard<std::mutex> lock(st.mu);
-            std::memcpy(st.bf16z_bt_host.get(), bt.data(), static_cast<size_t>(p_last) * sizeof(int32_t));
-            FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt.get(), st.bf16z_bt_host.get(),
-                                         static_cast<size_t>(p_last) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
-                          "export_bf16z_kv_native bt");
-            kernels::bf16z_read_page_raw_slots(base, (int64_t)page_bytes_, st.bf16z_bt.get(), p_first, p_last,
-                                               st.bf16z_slots.get(), stream);
-            FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt_host.get(), st.bf16z_slots.get(),
-                                         static_cast<size_t>(n_full) * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
-                          "export_bf16z_kv_native slots d2h");
-            FAF_HIP_CHECK(hipStreamSynchronize(stream), "export_bf16z_kv_native slots sync");
-            std::memcpy(slots.data(), st.bf16z_bt_host.get(), static_cast<size_t>(n_full) * sizeof(int32_t));
+            try {
+                std::memcpy(st.bf16z_bt_host.get(), bt.data(), static_cast<size_t>(p_last) * sizeof(int32_t));
+                FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt.get(), st.bf16z_bt_host.get(),
+                                             static_cast<size_t>(p_last) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+                              "export_bf16z_kv_native bt");
+                kernels::bf16z_read_page_raw_slots(base, (int64_t)page_bytes_, st.bf16z_bt.get(), p_first, p_last,
+                                                   st.bf16z_slots.get(), stream);
+                FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt_host.get(), st.bf16z_slots.get(),
+                                             static_cast<size_t>(n_full) * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
+                              "export_bf16z_kv_native slots d2h");
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "export_bf16z_kv_native slots sync");
+                std::memcpy(slots.data(), st.bf16z_bt_host.get(), static_cast<size_t>(n_full) * sizeof(int32_t));
+            } catch (...) {
+                (void)hipStreamSynchronize(stream);
+                throw;
+            }
         }
         const size_t raw_elems = static_cast<size_t>(kKvPageSize * spec_.W);
         for (int64_t i = 0; i < n_full; ++i) {
@@ -836,19 +910,30 @@ void KvPagePool::import_bf16z_kv_native(const std::vector<int32_t> &bt, uint8_t 
     const int64_t n_full = p_last - p_first;
     if (n_full > 0) {
         FAF_CHECK((int64_t)bt.size() >= p_last, "KvPagePool::import_bf16z_kv_native: block_table too small");
+        FAF_CHECK(p_last <= total_pages_, "KvPagePool::import_bf16z_kv_native: p_last ", p_last, " > total_pages ",
+                  total_pages_);
+        const size_t plane_sz = kernels::bf16z_plane_bytes(spec_.W);
+        // Validate every verbatim compressed page on host BEFORE touching GPU pages or releasing raw_slots!
+        for (int64_t i = 0; i < n_full; ++i) {
+            validate_bf16z_native_page(cur + static_cast<size_t>(i) * plane_sz, spec_.W, what);
+        }
         // Free any old raw overflow slots owned by pages about to be overwritten verbatim!
         {
             Staging &st = import_;
             std::lock_guard<std::mutex> lock(st.mu);
-            std::memcpy(st.bf16z_bt_host.get(), bt.data(), static_cast<size_t>(p_last) * sizeof(int32_t));
-            FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt.get(), st.bf16z_bt_host.get(),
-                                         static_cast<size_t>(p_last) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
-                          "import_bf16z_kv_native bt");
-            kernels::bf16z_release_page_raw_slots(base, (int64_t)page_bytes_, st.bf16z_bt.get(), p_first, p_last,
-                                                  bf16z_ovf_, stream);
-            FAF_HIP_CHECK(hipStreamSynchronize(stream), "import_bf16z_kv_native release sync");
+            try {
+                std::memcpy(st.bf16z_bt_host.get(), bt.data(), static_cast<size_t>(p_last) * sizeof(int32_t));
+                FAF_HIP_CHECK(hipMemcpyAsync(st.bf16z_bt.get(), st.bf16z_bt_host.get(),
+                                             static_cast<size_t>(p_last) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+                              "import_bf16z_kv_native bt");
+                kernels::bf16z_release_page_raw_slots(base, (int64_t)page_bytes_, st.bf16z_bt.get(), p_first, p_last,
+                                                      bf16z_ovf_, stream);
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "import_bf16z_kv_native release sync");
+            } catch (...) {
+                (void)hipStreamSynchronize(stream);
+                throw;
+            }
         }
-        const size_t plane_sz = kernels::bf16z_plane_bytes(spec_.W);
         std::vector<Span> spans;
         spans.reserve(static_cast<size_t>(n_full));
         for (int64_t pg = p_first; pg < p_last; ++pg) {
@@ -862,11 +947,15 @@ void KvPagePool::import_bf16z_kv_native(const std::vector<int32_t> &bt, uint8_t 
 }
 
 void KvPagePool::import_bf16z_native_ovf(const std::vector<int32_t> &bt, uint8_t *base, uint32_t page_idx,
-                                         const uint8_t *raw_bf16, hipStream_t stream, const char *what) const {
-    FAF_CHECK(spec_.kv_bf16z && (size_t)page_idx < bt.size(), "KvPagePool::import_bf16z_native_ovf: bad args");
+                                         int64_t n, int64_t from, const uint8_t *raw_bf16, hipStream_t stream,
+                                         const char *what) const {
+    int64_t p_first = 0, p_last = 0, head_end = 0, tail_start = 0;
+    bf16z_split_range(from, n, p_first, p_last, head_end, tail_start);
+    FAF_CHECK(spec_.kv_bf16z && static_cast<int64_t>(page_idx) >= p_first &&
+                  static_cast<int64_t>(page_idx) < p_last && (size_t)page_idx < bt.size(),
+              "KvPagePool::import_bf16z_native_ovf: page_idx=", page_idx, " outside [", p_first, ", ", p_last, ")");
     const int64_t pos0 = static_cast<int64_t>(page_idx) * kKvPageSize;
-    uint8_t *const dummy_cur = const_cast<uint8_t *>(raw_bf16);
-    uint8_t *cur = dummy_cur;
+    uint8_t *cur = const_cast<uint8_t *>(raw_bf16);
     copy_bf16z_kv(bt, base, cur, pos0 + kKvPageSize, pos0, false, stream, what);
 }
 

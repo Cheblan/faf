@@ -415,7 +415,7 @@ func KVPageBytes(arch, kvPrec string, useMtp bool) uint64 {
 	}
 	if useMtp {
 		mtpKvSz := uint64(KVPageSize*sp.W) * e
-		if bf16z {
+		if bf16z && arch != "qwen4exp" {
 			mtpKvSz = bf16zPlaneBytes(sp.W)
 		}
 		cur = align256(cur) + mtpKvSz
@@ -423,6 +423,28 @@ func KVPageBytes(arch, kvPrec string, useMtp bool) uint64 {
 		cur = align256(cur) + bkSz
 	}
 	return align256(cur)
+}
+
+func bf16zExtraBytes(arch string, pages uint64, useMtp bool) uint64 {
+	sp, ok := ArchSpecs[arch]
+	if !ok || pages == 0 {
+		return 0
+	}
+	planes := uint64(sp.NAttn * 2)
+	if useMtp && arch != "qwen4exp" {
+		planes += 2
+	}
+	maxSlots := (pages*planes + 63) / 64
+	if maxSlots < 16 {
+		maxSlots = 16
+	}
+	rawSlab := maxSlots * uint64(KVPageSize*sp.W) * 2
+	stageRows := uint64(65536)
+	if arch == "mistral5" {
+		stageRows = 262144
+	}
+	stageBuf := 2 * stageRows * uint64(sp.W) * 2
+	return rawSlab + stageBuf
 }
 
 func EstimateKVBytes(arch, kvPrec string, poolTokens, slots int64, useMtp bool) uint64 {
@@ -434,7 +456,11 @@ func EstimateKVBytes(arch, kvPrec string, poolTokens, slots int64, useMtp bool) 
 	if slots < 1 {
 		slots = 1
 	}
-	return pages*KVPageBytes(arch, kvPrec, useMtp) + uint64(slots)*sp.FixedPerSlot
+	var extra uint64
+	if strings.EqualFold(kvPrec, "bf16z") {
+		extra = bf16zExtraBytes(arch, pages, useMtp)
+	}
+	return pages*KVPageBytes(arch, kvPrec, useMtp) + extra + uint64(slots)*sp.FixedPerSlot
 }
 
 func ScaleKVBytes(base uint64, arch, prevKv, nextKv string, prevPool, nextPool int64, prevMtp, nextMtp bool) uint64 {
@@ -447,11 +473,17 @@ func ScaleKVBytes(base uint64, arch, prevKv, nextKv string, prevPool, nextPool i
 	if pPrev > 0 && pNext > 0 && pPrev != pNext {
 		est *= float64(pNext) / float64(pPrev)
 	} else if prevKv != "" && nextKv != "" && !strings.EqualFold(prevKv, nextKv) {
-		if strings.EqualFold(prevKv, "bf16") && strings.EqualFold(nextKv, "q8") {
-			est *= 0.62
-		} else if strings.EqualFold(prevKv, "q8") && strings.EqualFold(nextKv, "bf16") {
-			est /= 0.62
+		ratio := func(k string) float64 {
+			switch strings.ToLower(k) {
+			case "q8":
+				return 0.62
+			case "bf16z":
+				return 0.78
+			default:
+				return 1.0
+			}
 		}
+		est *= ratio(nextKv) / ratio(prevKv)
 	}
 	if prevPool > 0 && nextPool > 0 && prevPool != nextPool {
 		est *= float64(nextPool) / float64(prevPool)

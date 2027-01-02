@@ -347,7 +347,7 @@
     },
     "kv-cache": {
       "label": "KV cache precision",
-      "desc": "Default bf16 is lossless; q8 uses ~56% of bf16 memory for attention cache."
+      "desc": "bf16 (default, lossless), bf16z (0-ULP lossless 12-bpw, ~76% of bf16 memory), or q8 (~56% of bf16 memory, lossy)."
     },
     "chunk": {
       "label": "Prefill chunk size",

@@ -1707,6 +1707,7 @@ void Qwen4MoeSession::export_state(int seq, const Qwen4MoeSnapshot &s, uint8_t *
                 " (the snapshot's position - 1)");
     const size_t base_bytes = state_bytes(n, from);
     if (kv_format_ == KvFormat::Bf16z) {
+        kv_pool_->check_bf16z_overflow("Qwen4MoeSession::export_state", sq.copy_stream);
         FAF_CHECK(bytes >= base_bytes, "Qwen4MoeSession::export_state: buffer ", bytes,
                     " bytes < base state ", base_bytes);
     } else {
@@ -1860,6 +1861,24 @@ void Qwen4MoeSession::import_state(int seq, const uint8_t *in, size_t bytes, int
         FAF_CHECK(bytes == base_bytes + static_cast<size_t>(bf16z_n_ovf) * entry_b,
                     "Qwen4MoeSession::import_state: bf16z size mismatch (", bytes, " vs ",
                     base_bytes + static_cast<size_t>(bf16z_n_ovf) * entry_b, ")");
+        // Pre-validate every overflow header (plane_id, full-page range, no duplicates) before touching slot state.
+        int64_t p_first = 0, p_last = 0;
+        KvPagePool::bf16z_full_page_range(from, n, p_first, p_last);
+        const uint32_t max_planes = static_cast<uint32_t>(kv_pool_->spec().n_attn_layers * 2 + (mtp_ ? 2 : 0));
+        std::vector<uint64_t> seen;
+        seen.reserve(bf16z_n_ovf);
+        const uint8_t *ovf_scan = in + base_bytes - sizeof(KvPagePool::Bf16zNativeFooter);
+        for (uint32_t i = 0; i < bf16z_n_ovf; ++i) {
+            KvPagePool::Bf16zNativeOvfHdr oh{};
+            std::memcpy(&oh, ovf_scan + static_cast<size_t>(i) * entry_b, sizeof(oh));
+            FAF_CHECK(oh.plane_id < max_planes, "Qwen4MoeSession::import_state: invalid bf16z ovf plane_id=", oh.plane_id);
+            FAF_CHECK(static_cast<int64_t>(oh.page_idx) >= p_first && static_cast<int64_t>(oh.page_idx) < p_last,
+                      "Qwen4MoeSession::import_state: bf16z ovf page_idx=", oh.page_idx, " outside [", p_first, ", ", p_last, ")");
+            seen.push_back((static_cast<uint64_t>(oh.plane_id) << 32) | oh.page_idx);
+        }
+        std::sort(seen.begin(), seen.end());
+        FAF_CHECK(std::adjacent_find(seen.begin(), seen.end()) == seen.end(),
+                  "Qwen4MoeSession::import_state: duplicate bf16z ovf (plane_id, page_idx)");
     } else {
         FAF_CHECK(bytes == base_bytes, "Qwen4MoeSession::import_state: ", bytes, " bytes, the state at ", n,
                     from > 0 ? " (a delta from " + std::to_string(from) + ")" : std::string(), " is ", base_bytes,
@@ -1890,8 +1909,14 @@ void Qwen4MoeSession::import_state(int seq, const uint8_t *in, size_t bytes, int
     const bool carry_tail = hdr.has_image == 1 && hdr.ntriples > 0 && !triple_uniform(hdr.triples + (hdr.ntriples - 1) * 3);
     const int64_t b0 = from / kernels::kQsaBlock, b1 = n / kernels::kQsaBlock;
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4MoeSession::import_state");
-    // Paged K/V: maps what rows [0, n) need; a deeper previous conversation's pages stay mapped (never released).
-    ensure_rows(sq, n);
+    // Paged K/V: for from==0 reset first so shared/published pages are never overwritten in place or have live
+    // sibling raw_slots freed; for from>0 unshare every page covering [from, n).
+    if (from == 0) {
+        reset(seq);
+        ensure_rows(sq, n);
+    } else {
+        runtime::kv_ensure_rows_for_write(*kv_pool_, sq, from, n, stream_, "Qwen4MoeSession::import_state");
+    }
     const Qwen4MoeDims &D = m_.dims();
     const size_t e = es(m_.act());
     uint8_t *cur = const_cast<uint8_t *>(in);
@@ -1961,7 +1986,7 @@ void Qwen4MoeSession::import_state(int seq, const uint8_t *in, size_t bytes, int
             } else {
                 FAF_FAIL("Qwen4MoeSession::import_state: invalid bf16z ovf plane_id=", oh.plane_id);
             }
-            kv_pool_->import_bf16z_native_ovf(sq.block_table, plane_base, oh.page_idx, cur, stream_,
+            kv_pool_->import_bf16z_native_ovf(sq.block_table, plane_base, oh.page_idx, n, from, cur, stream_,
                                               "bf16z native ovf");
             cur += raw_b;
         }
@@ -2018,8 +2043,11 @@ std::vector<float> Qwen4MoeSession::read_back(size_t n_floats, const char *what,
     if (n_cand_rows) d2h(host + logits_off, cand_dev_.get(), cand_bytes + (size_t)n_cand_rows * 4, "candidates");
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4MoeSession::read_back", what, ": end of the forward");
     const std::string tag = std::string("Qwen4MoeSession") + what;
-    FAF_CHECK(*bf16z_err == 0u, tag, ": bf16z raw overflow slab exhausted (max_slots=",
-              kv_pool_->bf16z_overflow().max_slots, ")");
+    if (*bf16z_err != 0u) {
+        kv_pool_->clear_bf16z_err_flag(stream_);
+        FAF_FAIL(tag, ": bf16z raw overflow slab exhausted (max_slots=",
+                 kv_pool_->bf16z_overflow().max_slots, ")");
+    }
     // Check in causal pipeline order (embedding -> per-layer kv8 -> QSA attention -> experts -> router) so a downstream
     // router NaN cannot mask the originating layer or kernel; log any extra active errors before throwing on the first.
     int first_layer = -1, first_kind = -1;
@@ -4516,6 +4544,7 @@ std::vector<float> Qwen4MoeSession::forward_mtp_seq(int seq, int32_t token_id, i
                                    hipMemcpyDeviceToHost, stream_),
                     "reading back MTP logits");
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "syncing MTP stream");
+    if (kv_format_ == KvFormat::Bf16z) kv_pool_->check_bf16z_overflow("Qwen4MoeSession::forward_mtp_seq", stream_);
     mtp_done(seq, step);
     return logits;
 }
@@ -4934,6 +4963,7 @@ std::vector<Qwen4MoeSession::MtpTop2> Qwen4MoeSession::mtp_batch_reduce(const st
                                    hipMemcpyDeviceToHost, stream_),
                     "reading batched MTP picks");
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "syncing batched MTP draft");
+    if (kv_format_ == KvFormat::Bf16z) kv_pool_->check_bf16z_overflow("Qwen4MoeSession::mtp_batch_reduce", stream_);
     // Decode picks and return MtpTop2 results.
     std::vector<MtpTop2> results((size_t)T);
     for (size_t r = 0; r < (size_t)T; ++r) {
@@ -4978,6 +5008,8 @@ std::vector<Qwen4MoeSession::MtpTop2> Qwen4MoeSession::forward_mtp_top2_batch(co
                                        hipMemcpyDeviceToHost, stream_),
                         "reading draft2s MTP picks");
         FAF_HIP_CHECK(hipStreamSynchronize(stream_), "syncing draft2s MTP draft");
+        if (kv_format_ == KvFormat::Bf16z)
+            kv_pool_->check_bf16z_overflow("Qwen4MoeSession::forward_mtp_top2_batch", stream_);
         std::vector<MtpTop2> results((size_t)T);
         for (size_t r = 0; r < (size_t)T; ++r) {
             const kernels::MtpPick &p = host_picks[r];
@@ -5031,6 +5063,8 @@ std::vector<Qwen4MoeSession::MtpCands> Qwen4MoeSession::forward_mtp_cands_batch(
                                        hipMemcpyDeviceToHost, stream_),
                         "reading draft2s MTP picks");
         FAF_HIP_CHECK(hipStreamSynchronize(stream_), "syncing draft2s MTP cands");
+        if (kv_format_ == KvFormat::Bf16z)
+            kv_pool_->check_bf16z_overflow("Qwen4MoeSession::forward_mtp_cands_batch", stream_);
 
         std::vector<MtpCands> out((size_t)T);
         for (size_t r = 0; r < (size_t)T; ++r) {

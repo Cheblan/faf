@@ -377,7 +377,7 @@ private:
 // of the image rows: t = the block start, h/w its within-block indices, the walk's rule).
 // The full-attention layers' K/V cache: in the activation dtype, or 8 bits (kernels/kv8.hpp). Q8 keeps ~56% of the
 // bytes; the rows of the newest incomplete 32-token group stay in a small tail in the activation dtype.
-// KvFormat; the attention layers' K/V cache format. The MTP head's own K/V stays in the activation dtype either way.
+// KvFormat: K/V cache format ("bf16" / "bf16z" / "q8"; on qwen4exp, q8 and bf16z keep MTP K/V in activation dtype).
 enum class KvFormat { Act, Q8, Bf16z };
 const char *kv_format_name(KvFormat f);  // "bf16" / "bf16z" / "q8" (Act is named by the config as bf16)
 KvFormat parse_kv_format(const std::string &v);  // "bf16" -> Act, "bf16z" -> Bf16z, "q8" -> Q8; anything else throws
