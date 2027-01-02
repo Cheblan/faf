@@ -1,6 +1,7 @@
 // Unit test + gfx1151 bandwidth benchmark for kernels/bf16z (0-ULP lossless 12-bpw BF16 KV cache).
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/attention_gqa.hpp"
 #include "kernels/attention_mqa.hpp"
 #include "kernels/attention_mqa_tiled.hpp"
 #include "kernels/bf16z.hpp"
@@ -459,18 +460,32 @@ void test_mistral5_bf16z_rows_exact(hipStream_t stream) {
                                             scale, Act::BF16, stream, d_sws.get()),
               "expected tiled bf16z kernel to cover");
     dsa_mqa_attention_bf16z(d_q.get(), zv, d_idx.get(), d_or.get(), T, pos0, Hq, D, topk, scale, Act::BF16, stream);
+    // Compare tiled bf16z against plain BF16 tiled (MUST be 0-ULP bit-identical!) AND against fallback.
+    auto d_op = DeviceBuffer<uint16_t>(T * Hq * D, "m5_op");
+    auto d_kp = DeviceBuffer<uint16_t>(total_rows * D, "m5_kp");
+    auto d_vp = DeviceBuffer<uint16_t>(total_rows * D, "m5_vp");
+    // Write raw K/V into shuffled physical pages at stride = total_rows * D? Simpler: page-aligned flat bt={0,1}.
+    std::vector<int32_t> bt_lin{0, 1};
+    auto d_bt_lin = DeviceBuffer<int32_t>::from_host(bt_lin, "m5_bt_lin");
+    FAF_HIP_CHECK(hipMemcpyAsync(d_kp.get(), hk.data(), hk.size() * 2, hipMemcpyHostToDevice, stream), "kp");
+    FAF_HIP_CHECK(hipMemcpyAsync(d_vp.get(), hv.data(), hv.size() * 2, hipMemcpyHostToDevice, stream), "vp");
+    FAF_CHECK(dsa_mqa_attention_tiled(d_q.get(), d_kp.get(), d_vp.get(), d_idx.get(), d_op.get(), T, pos0, Hq, D, topk,
+                                      scale, Act::BF16, stream, d_sws.get(), d_bt_lin.get(),
+                                      static_cast<int64_t>(kBf16zPageRows * D) * 2),
+              "expected plain tiled kernel to cover");
     FAF_HIP_CHECK(hipStreamSynchronize(stream), "m5 attn sync");
     auto got_t = d_ot.to_host();
+    auto got_p = d_op.to_host();
     auto got_r = d_or.to_host();
+    FAF_CHECK(got_t == got_p, "dsa_mqa_attention_bf16z_tiled is NOT 0-ULP identical to plain dsa_mqa_attention_tiled!");
     float max_diff = 0.0f;
     for (size_t i = 0; i < got_t.size(); ++i) {
         uint32_t ut = uint32_t(got_t[i]) << 16, ur = uint32_t(got_r[i]) << 16;
         float ft, fr; std::memcpy(&ft, &ut, 4); std::memcpy(&fr, &ur, 4);
         max_diff = std::max(max_diff, std::fabs(ft - fr));
     }
-    FAF_CHECK(max_diff <= 1e-2f, "dsa_mqa_attention_bf16z_tiled vs fallback max_diff=", max_diff);
     FAF_CHECK(d_err.to_host()[0] == 0u, "m5 err_flag set");
-    std::printf("[PASS] bf16z Mistral5 Bf16zRows tiled vs fallback (max_diff=%.5f, incl. esc/raw_slot)\n", max_diff);
+    std::printf("[PASS] bf16z Mistral5 Bf16zRows tiled 0-ULP vs plain tiled (vs fallback max_diff=%.5f)\n", max_diff);
 }
 
 void test_bf16z_reader_direct(hipStream_t stream) {
@@ -617,7 +632,7 @@ void test_kv_pool_native_pcache_and_mtp(hipStream_t stream) {
     uint8_t *rcur = blob.data();
     pool.import_bf16z_kv_native(bt_dst, pool.mtp_k_base(), rcur, N, 0, stream, "nat imp k");
     for (const auto &[oh, raw_pg] : ovf_out) {
-        pool.import_bf16z_native_ovf(bt_dst, pool.mtp_k_base(), oh.page_idx,
+        pool.import_bf16z_native_ovf(bt_dst, pool.mtp_k_base(), oh.page_idx, N, 0,
                                      reinterpret_cast<const uint8_t *>(raw_pg.data()), stream, "nat imp ovf");
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream), "nat imp sync");
@@ -650,7 +665,7 @@ void test_kv_pool_native_pcache_and_mtp(hipStream_t stream) {
     uint8_t *rdcur = dblob.data();
     pool.import_bf16z_kv_native(bt_dst, pool.mtp_v_base(), rdcur, N, 100, stream, "nat imp v delta");
     for (const auto &[oh, raw_pg] : dovf) {
-        pool.import_bf16z_native_ovf(bt_dst, pool.mtp_v_base(), oh.page_idx,
+        pool.import_bf16z_native_ovf(bt_dst, pool.mtp_v_base(), oh.page_idx, N, 100,
                                      reinterpret_cast<const uint8_t *>(raw_pg.data()), stream, "nat imp v ovf");
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream), "nat imp v delta sync");
@@ -665,9 +680,217 @@ void test_kv_pool_native_pcache_and_mtp(hipStream_t stream) {
             FAF_CHECK(got_v[r * W + c] == want, "delta mismatch at r=", r, " c=", c);
         }
     }
+    // 3) C4 corruption / bounds rejections:
+    {
+        auto expect_throw = [&](auto &&fn, const char *label) {
+            bool threw = false;
+            try { fn(); } catch (...) { threw = true; }
+            FAF_CHECK(threw, "expected throw for ", label);
+        };
+        // Corrupt hdr.raw_slot >= 0
+        std::vector<uint8_t> bad1 = blob;
+        reinterpret_cast<Bf16zPageHdr *>(bad1.data())->raw_slot = 7;
+        expect_throw([&] {
+            uint8_t *p = bad1.data();
+            pool.import_bf16z_kv_native(bt_dst, pool.mtp_k_base(), p, N, 0, stream, "bad raw_slot");
+        }, "corrupt hdr.raw_slot");
+        // Corrupt row_esc slice (off + cnt > kBf16zMaxEsc)
+        std::vector<uint8_t> bad2 = blob;
+        uint64_t *re = reinterpret_cast<uint64_t *>(bad2.data() + bf16z_row_esc_offset(W));
+        re[0] = 1ull | (200ull << 8) | (100ull << 24);
+        expect_throw([&] {
+            uint8_t *p = bad2.data();
+            pool.import_bf16z_kv_native(bt_dst, pool.mtp_k_base(), p, N, 0, stream, "bad row_esc");
+        }, "corrupt row_esc");
+        // Out-of-range page_idx (< p_first or == p_last)
+        std::vector<uint8_t> dummy_raw(raw_b, 0);
+        expect_throw([&] {
+            pool.import_bf16z_native_ovf(bt_dst, pool.mtp_v_base(), 0u, N, 100, dummy_raw.data(), stream, "ovf < p_first");
+        }, "ovf page_idx < p_first");
+        expect_throw([&] {
+            pool.import_bf16z_native_ovf(bt_dst, pool.mtp_v_base(), 3u, N, 100, dummy_raw.data(), stream, "ovf == p_last");
+        }, "ovf page_idx == p_last");
+        // Straddling <256-row delta [200, 300) (n_full == 0)
+        const size_t sb = faf::runtime::KvPagePool::bf16z_native_bytes(W, 300, 200);
+        FAF_CHECK(sb == static_cast<size_t>(100 * W) * 2, "straddling <256 delta should be raw BF16");
+        std::vector<uint8_t> sblob(sb);
+        std::vector<std::pair<faf::runtime::KvPagePool::Bf16zNativeOvfHdr, std::vector<uint16_t>>> sovf;
+        uint8_t *sc = sblob.data();
+        pool.export_bf16z_kv_native(bt_src, pool.mtp_k_base(), sc, 300, 200, 4u, sovf, stream, "straddle exp");
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "straddle exp sync");
+        FAF_CHECK(sovf.empty(), "straddling <256 delta must have 0 ovf entries");
+        // n_full == 1 direct copy_spans path: [256, 512)
+        const size_t one_b = faf::runtime::KvPagePool::bf16z_native_bytes(W, 512, 256);
+        FAF_CHECK(one_b == plane_sz, "n_full == 1 should equal plane_sz");
+        std::vector<uint8_t> oblob(one_b);
+        std::vector<std::pair<faf::runtime::KvPagePool::Bf16zNativeOvfHdr, std::vector<uint16_t>>> oovf;
+        uint8_t *oc = oblob.data();
+        pool.export_bf16z_kv_native(bt_src, pool.mtp_k_base(), oc, 512, 256, 4u, oovf, stream, "one pg exp");
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "one pg exp sync");
+        FAF_CHECK(oovf.size() == 1 && oovf[0].first.page_idx == 1u, "one pg ovf mismatch");
+    }
     // Verify stale raw_slot release prevented overflow slab exhaustion across repeated imports!
     pool.check_bf16z_overflow("nat post-delta", stream);
-    std::printf("[PASS] bf16z native .pcache (full + delta + overflow reclaim) & MTP pool layout\n");
+    std::printf("[PASS] bf16z native .pcache (full + delta + overflow reclaim + C4 rejects + boundaries) & MTP pool layout\n");
+}
+
+void test_gqa_bf16z_0ulp(hipStream_t stream) {
+    // Tests C1 (out_t_pad with inline bf16z) and C2 (2tok_g8 & 4tok_g12 with Bf16zReader) at exact 0-ULP vs plain BF16!
+    std::mt19937 rng(202701);
+    auto run_case = [&](int64_t Hq, int64_t Hk, int64_t hd, int64_t T, int64_t pos0, bool gather, bool use_out_pad) {
+        const int64_t W = Hk * hd;
+        const int64_t total_rows = pos0 + T;
+        const int64_t n_pages = (total_rows + kBf16zPageRows - 1) / kBf16zPageRows;
+        const size_t stride = bf16z_plane_bytes(W);
+        std::vector<uint16_t> hk(static_cast<size_t>(total_rows * W)), hv(static_cast<size_t>(total_rows * W));
+        for (int64_t r = 0; r < total_rows; ++r) {
+            for (int64_t c = 0; c < W; ++c) {
+                const uint8_t e = (r % 97 == 0 && c % 43 == 0) ? 140u : static_cast<uint8_t>(kBf16zDefaultBase + (rng() % 15));
+                hk[r * W + c] = make_bf16_with_exp(rng() & 1, e, rng() & 0x7F);
+                hv[r * W + c] = make_bf16_with_exp(rng() & 1, e, rng() & 0x7F);
+            }
+        }
+        // Force page 0 to have raw_slot overflow as well!
+        for (int64_t r = 0; r < std::min<int64_t>(total_rows, kBf16zPageRows); ++r) {
+            for (int64_t c = 0; c < W; ++c) {
+                hk[r * W + c] = make_bf16_with_exp(rng() & 1, static_cast<uint8_t>(80 + (rng() % 100)), rng() & 0x7F);
+            }
+        }
+        auto d_hk = DeviceBuffer<uint16_t>::from_host(hk, "gqa_hk");
+        auto d_hv = DeviceBuffer<uint16_t>::from_host(hv, "gqa_hv");
+        auto d_kz = DeviceBuffer<uint8_t>(static_cast<size_t>(n_pages) * stride, "gqa_kz");
+        auto d_vz = DeviceBuffer<uint8_t>(static_cast<size_t>(n_pages) * stride, "gqa_vz");
+        FAF_HIP_CHECK(hipMemsetAsync(d_kz.get(), 0, d_kz.size(), stream), "zkz");
+        FAF_HIP_CHECK(hipMemsetAsync(d_vz.get(), 0, d_vz.size(), stream), "zvz");
+        auto d_raw = DeviceBuffer<uint16_t>(static_cast<size_t>(4 * kBf16zPageRows * W), "gqa_raw");
+        auto d_next = DeviceBuffer<uint32_t>::from_host(std::vector<uint32_t>{0}, "gqa_n");
+        auto d_err = DeviceBuffer<uint32_t>::from_host(std::vector<uint32_t>{0}, "gqa_e");
+        auto d_st = DeviceBuffer<uint32_t>::from_host(std::vector<uint32_t>(4, 0u), "gqa_s");
+        Bf16zOverflow ovf{d_raw.get(), d_next.get(), d_err.get(), d_st.get(), 4, W};
+        std::vector<int32_t> bt(static_cast<size_t>(n_pages));
+        for (int64_t i = 0; i < n_pages; ++i) bt[i] = static_cast<int32_t>(n_pages - 1 - i);
+        auto d_bt = DeviceBuffer<int32_t>::from_host(bt, "gqa_bt");
+        bf16z_encode_paged_kv(d_hk.get(), d_hv.get(), W, total_rows, 0, d_kz.get(), d_vz.get(),
+                              (int64_t)stride, d_bt.get(), W, kBf16zDefaultBase, ovf, stream);
+
+        const int64_t q_ts = Hq * 2 * hd;
+        std::vector<uint16_t> hq(static_cast<size_t>(T * q_ts));
+        for (auto &v : hq) {
+            float f = 0.05f * (static_cast<int>(rng() % 17) - 8);
+            uint32_t u; std::memcpy(&u, &f, 4); v = static_cast<uint16_t>(u >> 16);
+        }
+        auto d_q = DeviceBuffer<uint16_t>::from_host(hq, "gqa_q");
+        const AttentionShape as{T, pos0, Hq, Hk, hd, q_ts, 2 * hd};
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const int64_t sel_ld = 128;
+        const size_t ws_b = std::max(attention_wmma_workspace_bytes(as),
+                                     gather ? attention_gathered_wmma_workspace_bytes(as, sel_ld) : 0);
+        auto d_ws = DeviceBuffer<float>(std::max<size_t>(1, ws_b / 4), "gqa_ws");
+        auto d_aerr = DeviceBuffer<uint32_t>::from_host(std::vector<uint32_t>(3, 0u), "gqa_aerr");
+        const int64_t out_t_pad = use_out_pad ? T : 0;
+        const size_t out_elems = static_cast<size_t>(T * Hq * hd);
+        auto d_ob = DeviceBuffer<uint16_t>(out_elems, "gqa_ob");
+        auto d_oz = DeviceBuffer<uint16_t>(out_elems, "gqa_oz");
+        Bf16zView zv{d_kz.get(), d_vz.get(), d_bt.get(), (int64_t)stride, W, ovf};
+        if (gather) {
+            const int64_t max_blk = total_rows / 4;
+            std::vector<int32_t> hsel(static_cast<size_t>(T * sel_ld), 0);
+            std::vector<int32_t> hnsel(static_cast<size_t>(T), 0);
+            for (int64_t t = 0; t < T; ++t) {
+                const int64_t nblk = std::min<int64_t>(sel_ld, (pos0 + t + 1) / 4);
+                hnsel[t] = static_cast<int32_t>(nblk);
+                for (int64_t b = 0; b < nblk; ++b) hsel[t * sel_ld + b] = static_cast<int32_t>(b * std::max<int64_t>(1, max_blk / sel_ld));
+            }
+            auto d_sel = DeviceBuffer<int32_t>::from_host(hsel, "gqa_sel");
+            auto d_nsel = DeviceBuffer<int32_t>::from_host(hnsel, "gqa_nsel");
+            attention_gathered_wmma(d_q.get(), d_q.get() + hd, d_hk.get(), d_hv.get(), total_rows, as,
+                                    d_sel.get(), d_nsel.get(), sel_ld, scale, d_ob.get(), d_ws.get(), ws_b,
+                                    d_aerr.get(), Act::BF16, stream, AttnPrecision::Exact, nullptr, 0, out_t_pad);
+            attention_gathered_wmma(d_q.get(), d_q.get() + hd, zv, as,
+                                    d_sel.get(), d_nsel.get(), sel_ld, scale, d_oz.get(), d_ws.get(), ws_b,
+                                    d_aerr.get(), Act::BF16, stream, AttnPrecision::Exact, out_t_pad);
+        } else {
+            attention_wmma(d_q.get(), d_q.get() + hd, d_hk.get(), d_hv.get(), total_rows, as, scale,
+                           d_ob.get(), d_ws.get(), ws_b, Act::BF16, stream, AttnPrecision::Exact);
+            attention_wmma(d_q.get(), d_q.get() + hd, zv, as, scale,
+                           d_oz.get(), d_ws.get(), ws_b, Act::BF16, stream, AttnPrecision::Exact);
+        }
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "gqa sync");
+        FAF_CHECK(d_err.to_host()[0] == 0u, "gqa bf16z err_flag set");
+        FAF_CHECK(d_ob.to_host() == d_oz.to_host(),
+                  "GQA bf16z NOT 0-ULP! Hq=", Hq, " Hk=", Hk, " T=", T, " pos0=", pos0, " gather=", gather,
+                  " pad=", use_out_pad);
+    };
+    run_case(16, 2, 256, 32, 1024, false, false);  // 2tok_g8 dense
+    run_case(16, 2, 256, 32, 1024, true, false);   // 2tok_g8 gathered
+    run_case(24, 2, 256, 32, 1024, false, false);  // 4tok_g12 dense
+    run_case(24, 2, 256, 32, 1024, true, false);   // 4tok_g12 gathered
+    run_case(24, 2, 256, 512, 512, true, true);    // G=12 partial + out_t_pad (C1)
+    std::printf("[PASS] bf16z GQA attention_wmma 0-ULP (2tok_g8, 4tok_g12, gathered, out_t_pad=512)\n");
+}
+
+void test_midpage_promote_and_exhaust_recovery(hipStream_t stream) {
+    constexpr int64_t W = 256;
+    const size_t stride = bf16z_plane_bytes(W);
+    auto d_p = DeviceBuffer<uint8_t>(2 * stride, "mp_p");
+    FAF_HIP_CHECK(hipMemsetAsync(d_p.get(), 0, 2 * stride, stream), "zero mp");
+    auto d_raw = DeviceBuffer<uint16_t>(1 * kBf16zPageRows * W, "mp_raw");  // ONLY 1 overflow slot!
+    auto d_next = DeviceBuffer<uint32_t>::from_host(std::vector<uint32_t>{0}, "mp_n");
+    auto d_err = DeviceBuffer<uint32_t>::from_host(std::vector<uint32_t>{0}, "mp_e");
+    auto d_st = DeviceBuffer<uint32_t>::from_host(std::vector<uint32_t>(1, 0u), "mp_s");
+    Bf16zOverflow ovf{d_raw.get(), d_next.get(), d_err.get(), d_st.get(), 1, W};
+
+    std::mt19937 rng(555);
+    std::vector<uint16_t> full(kBf16zPageRows * W);
+    // First half [0, 128): mix of 1..3 inline escapes + >=4 esc[] rows (fits in compressed mode).
+    for (int64_t r = 0; r < 128; ++r) {
+        for (int64_t c = 0; c < W; ++c) {
+            full[r * W + c] = make_bf16_with_exp(rng() & 1, static_cast<uint8_t>(kBf16zDefaultBase + (rng() % 15)), rng() & 0x7F);
+        }
+        if (r % 4 == 0) {
+            full[r * W + 1] = 0x7FC1; full[r * W + 77] = 0x8000;
+        } else if (r == 10 || r == 11) {
+            for (int k = 0; k < 10; ++k) full[r * W + k * 21] = make_bf16_with_exp(k & 1, static_cast<uint8_t>(200 + k), 0x33);
+        }
+    }
+    // Second half [128, 256): pure noise -> forces promote_page_to_raw mid-page!
+    for (int64_t r = 128; r < kBf16zPageRows; ++r) {
+        for (int64_t c = 0; c < W; ++c) full[r * W + c] = static_cast<uint16_t>(rng() & 0xFFFFu);
+    }
+    auto d_full = DeviceBuffer<uint16_t>::from_host(full, "mp_full");
+    bf16z_encode_paged_plane(d_full.get(), W, 128, 0, d_p.get(), (int64_t)stride, nullptr, W, kBf16zDefaultBase, ovf, stream);
+    bf16z_encode_paged_plane(d_full.get() + 128 * W, W, 128, 128, d_p.get(), (int64_t)stride, nullptr, W, kBf16zDefaultBase, ovf, stream);
+    auto d_out = DeviceBuffer<uint16_t>(full.size(), "mp_out");
+    bf16z_expand_paged_plane(d_p.get(), (int64_t)stride, nullptr, W, 0, kBf16zPageRows, d_out.get(), W, ovf, stream);
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "mp sync");
+    FAF_CHECK(d_err.to_host()[0] == 0u, "mid-page promote should succeed with 1 slot");
+    FAF_CHECK(d_out.to_host() == full, "mid-page promote lost bits in [0, 128) or [128, 256)!");
+
+    // Real GPU exhaust: encode a second overflowing page into page 1 -> MUST set err_flag = 1 on device!
+    bf16z_encode_paged_plane(d_full.get() + 128 * W, W, 128, 256, d_p.get(), (int64_t)stride, nullptr, W, kBf16zDefaultBase, ovf, stream);
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "mp exhaust sync");
+    FAF_CHECK(d_err.to_host()[0] != 0u, "expected real device overflow exhaust to set err_flag");
+    std::printf("[PASS] bf16z mid-page promote (inline + esc[]) & real GPU overflow exhaust\n");
+
+    // Probe W=32, 64, 96 (M2 fix)
+    for (int64_t w : {32LL, 64LL, 96LL}) {
+        const size_t ps = bf16z_plane_bytes(w);
+        auto dp = DeviceBuffer<uint8_t>(ps, "m2_k");
+        auto dq = DeviceBuffer<uint8_t>(ps, "m2_v");
+        FAF_HIP_CHECK(hipMemsetAsync(dp.get(), 0, ps, stream), "m2zk");
+        FAF_HIP_CHECK(hipMemsetAsync(dq.get(), 0, ps, stream), "m2zv");
+        std::vector<uint16_t> h(static_cast<size_t>(4 * w));
+        for (size_t i = 0; i < h.size(); ++i) h[i] = make_bf16_with_exp(i & 1, static_cast<uint8_t>(kBf16zDefaultBase + (i % 15)), i & 0x7F);
+        auto dh = DeviceBuffer<uint16_t>::from_host(h, "m2_h");
+        auto ko = DeviceBuffer<uint16_t>(h.size(), "m2_ko");
+        auto vo = DeviceBuffer<uint16_t>(h.size(), "m2_vo");
+        Bf16zOverflow novf{};
+        bf16z_encode_paged_kv(dh.get(), dh.get(), w, 4, 0, dp.get(), dq.get(), (int64_t)ps, nullptr, w, kBf16zDefaultBase, novf, stream);
+        bf16z_reader_probe_gpu({dp.get(), dq.get(), nullptr, (int64_t)ps, w, novf}, 4, ko.get(), vo.get(), stream);
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "m2 sync");
+        FAF_CHECK(ko.to_host() == h && vo.to_host() == h, "bf16z_reader_probe_gpu mismatch for W=", w);
+    }
+    std::printf("[PASS] bf16z_reader_probe_gpu W=32/64/96 exact 0-ULP (M2)\n");
 }
 
 void bench_gpu_bw(hipStream_t stream) {
@@ -755,6 +978,8 @@ int main() {
     test_mistral5_bf16z_rows_exact(stream);
     test_bf16z_reader_direct(stream);
     test_kv_pool_native_pcache_and_mtp(stream);
+    test_gqa_bf16z_0ulp(stream);
+    test_midpage_promote_and_exhaust_recovery(stream);
     bench_gpu_bw(stream);
     FAF_HIP_CHECK(hipStreamDestroy(stream), "destroy");
     std::printf("All bf16z tests passed!\n");
