@@ -77,15 +77,27 @@ function kv8Bytes(cap, W) {
   return cap * W * 2 + (cap / 32) * W * 4 + cap * (W / 32) * 4;
 }
 
+function bf16zPlaneBytes(W) {
+  return 16 + KV_PAGE_SIZE * W + (KV_PAGE_SIZE * W) / 2 + KV_PAGE_SIZE * 8 + 256 * 4;
+}
+
 function kvPageBytes(arch, kvPrec, useMtp = true) {
   const sp = ARCH_SPECS[arch];
   if (!sp) return 0;
-  const q8 = String(kvPrec || '').toLowerCase() === 'q8';
+  const kvMode = String(kvPrec || '').toLowerCase();
+  const q8 = kvMode === 'q8';
+  const bf16z = kvMode === 'bf16z';
   const e = 2; // BF16
   let cur = 0;
   if (q8) {
     const sz = kv8Bytes(KV_PAGE_SIZE, sp.W);
     for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + sz;
+  } else if (bf16z) {
+    const sz = bf16zPlaneBytes(sp.W);
+    for (let i = 0; i < sp.nAttn; i++) {
+      cur = align256(cur) + sz;
+      cur = align256(cur) + sz;
+    }
   } else {
     const sz = KV_PAGE_SIZE * sp.W * e;
     for (let i = 0; i < sp.nAttn; i++) {
@@ -96,7 +108,7 @@ function kvPageBytes(arch, kvPrec, useMtp = true) {
   const bkSz = sp.qsaKeysPerPage * sp.qsaD * e;
   for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + bkSz;
   if (useMtp) {
-    const mtpKvSz = KV_PAGE_SIZE * sp.W * e;
+    const mtpKvSz = bf16z ? bf16zPlaneBytes(sp.W) : KV_PAGE_SIZE * sp.W * e;
     cur = align256(cur) + mtpKvSz;
     cur = align256(cur) + mtpKvSz;
     cur = align256(cur) + bkSz;

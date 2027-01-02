@@ -377,17 +377,29 @@ func kv8Bytes(cap, w int64) uint64 {
 	return uint64(cap*w)*2 + uint64((cap/32)*w)*4 + uint64(cap*(w/32))*4
 }
 
+func bf16zPlaneBytes(w int64) uint64 {
+	return 16 + uint64(KVPageSize*w) + uint64(KVPageSize*w/2) + uint64(KVPageSize)*8 + 256*4
+}
+
 func KVPageBytes(arch, kvPrec string, useMtp bool) uint64 {
 	sp, ok := ArchSpecs[arch]
 	if !ok {
 		return 0
 	}
-	q8 := strings.EqualFold(strings.TrimSpace(kvPrec), "q8")
+	kvMode := strings.ToLower(strings.TrimSpace(kvPrec))
+	q8 := kvMode == "q8"
+	bf16z := kvMode == "bf16z"
 	const e uint64 = 2
 	var cur uint64
 	if q8 {
 		sz := kv8Bytes(KVPageSize, sp.W)
 		for i := 0; i < sp.NAttn; i++ {
+			cur = align256(cur) + sz
+		}
+	} else if bf16z {
+		sz := bf16zPlaneBytes(sp.W)
+		for i := 0; i < sp.NAttn; i++ {
+			cur = align256(cur) + sz
 			cur = align256(cur) + sz
 		}
 	} else {
@@ -403,6 +415,9 @@ func KVPageBytes(arch, kvPrec string, useMtp bool) uint64 {
 	}
 	if useMtp {
 		mtpKvSz := uint64(KVPageSize*sp.W) * e
+		if bf16z {
+			mtpKvSz = bf16zPlaneBytes(sp.W)
+		}
 		cur = align256(cur) + mtpKvSz
 		cur = align256(cur) + mtpKvSz
 		cur = align256(cur) + bkSz

@@ -82,9 +82,8 @@ void usage(const char *prog) {
 }
 
 KvFormat parse_kv(const std::string &s) {
-    if (s == "q8") return KvFormat::Q8;
-    if (s == "bf16" || s == "act") return KvFormat::Act;
-    FAF_FAIL("dump_logits: unsupported --kv '", s, "' (expected q8|bf16)");
+    if (s == "act") return KvFormat::Act;
+    return parse_kv_format(s);
 }
 
 kernels::DrPrecision parse_gdn_prec(const std::string &s) {
@@ -247,7 +246,7 @@ void run_dump(const DumpConfig &cfg, const std::vector<Window> &wins) {
 
     std::cout << "dump_logits: weights=" << cfg.weights << " windows=" << wins.size()
               << " max_len=" << max_len << " chunk=" << cfg.chunk << " vocab=" << V
-              << " batch_rows=" << batch_rows << " kv=" << (cfg.kv == KvFormat::Q8 ? "q8" : "bf16")
+              << " batch_rows=" << batch_rows << " kv=" << kv_format_name(cfg.kv)
               << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32")
               << " gdn=" << (cfg.prec.gdn == kernels::DrPrecision::Fast ? "fast"
                              : cfg.prec.gdn == kernels::DrPrecision::Half ? "half"
@@ -340,12 +339,13 @@ void run_dump_mistral5(const DumpConfig &cfg, const std::vector<Window> &wins) {
     Mistral5Model model(cfg.weights, cfg.act);
     const int64_t V = model.dims().vocab;
     const bool kv_q8 = (cfg.kv == KvFormat::Q8);
-    Mistral5Session session(model, cap, chunk, /*n_seqs=*/1, /*use_mtp=*/false, /*pool_capacity=*/0, kv_q8);
+    const bool kv_bf16z = (cfg.kv == KvFormat::Bf16z);
+    Mistral5Session session(model, cap, chunk, /*n_seqs=*/1, /*use_mtp=*/false, /*pool_capacity=*/0, kv_q8, kv_bf16z);
     session.set_precision(cfg.prec.attention);
 
     std::cout << "dump_logits [mistral5]: weights=" << cfg.weights << " windows=" << wins.size()
               << " max_len=" << max_len << " chunk=" << chunk << " vocab=" << V
-              << " kv=" << (kv_q8 ? "q8" : "bf16") << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32")
+              << " kv=" << kv_format_name(cfg.kv) << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32")
               << " attention=" << (cfg.prec.attention == kernels::AttnPrecision::Fast ? "bf16" : "bf16x2")
               << std::endl;
 

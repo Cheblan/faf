@@ -16,9 +16,9 @@
 namespace faf {
 
 Mistral5Backend::Mistral5Backend(const Mistral5Model &model, int64_t capacity, int64_t chunk, bool use_mtp,
-                                 int64_t n_seqs, int64_t pool_capacity, bool kv_q8)
+                                 int64_t n_seqs, int64_t pool_capacity, bool kv_q8, bool kv_bf16z)
     : model_(model), n_seqs_(n_seqs), mtp_(use_mtp && model.has_mtp()) {
-    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_, pool_capacity, kv_q8);
+    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_, pool_capacity, kv_q8, kv_bf16z);
     snapshots_.resize(static_cast<size_t>(n_seqs_));
     snap_valid_.resize(static_cast<size_t>(n_seqs_));
     for (int64_t s = 0; s < n_seqs_; ++s) {
@@ -725,7 +725,7 @@ void Mistral5Backend::export_snapshot(int seq, int slot, HostBuffer &out, int64_
     FAF_CHECK(can_restore_snapshot(seq, slot), "Mistral5Backend::export_snapshot: slot ", slot, " of seq ", seq,
                 " is not valid");
     const auto &s = snapshots_[static_cast<size_t>(seq)][static_cast<size_t>(slot)];
-    out.resize(session_->state_bytes(s.pos, from));
+    out.resize(session_->state_bytes_for_seq(seq, s, from));
     session_->export_state(seq, s, out.data(), out.size(), from);
 }
 
@@ -734,7 +734,7 @@ uint64_t Mistral5Backend::snapshot_bytes(int seq, int slot, int64_t from) const 
     FAF_CHECK(can_restore_snapshot(seq, slot), "Mistral5Backend::snapshot_bytes: slot ", slot, " of seq ", seq,
                 " is not valid");
     const auto &s = snapshots_[static_cast<size_t>(seq)][static_cast<size_t>(slot)];
-    return static_cast<uint64_t>(session_->state_bytes(s.pos, from));
+    return static_cast<uint64_t>(session_->state_bytes_for_seq(seq, s, from));
 }
 
 void Mistral5Backend::import_state(int seq, const HostBuffer &state, int64_t n, int64_t from) {
@@ -763,9 +763,11 @@ std::string Mistral5Backend::state_fingerprint() const {
     // entries from before the rename (or from removed half-u/half GDP modes) are never misread.
     const std::string prec = std::string("gdp=exact ") + describe_precision(session_->attention_precision());
     char buf[224];
+    // Native bf16z uses its own compressed .pcache layout ("kv-bf16z").
+    const char *kv_tag = session_->kv_q8() ? "kv-q8" : (session_->kv_bf16z() ? "kv-bf16z" : "kv-bf16");
     const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s %s B%lld%s%s %s%s", pack.c_str(),
                                 static_cast<unsigned long long>(wh), kernels::act_name(model_.act()),
-                                session_->kv_q8() ? "kv-q8" : "kv-bf16",
+                                kv_tag,
                                 static_cast<long long>(model_.dims().n_blocks), mtp_ ? " mtp" : "",
                                 model_.has_vision() ? " vis" : "", prec.c_str(),
                                 ablit_ ? (ablit_per_request_ ? " uncensor-req" : " uncensor") : "");
@@ -792,7 +794,7 @@ std::string Mistral5Backend::describe() const {
     std::string s = "Mistral5Backend (" + pack + ", " + std::to_string(model_.dims().n_blocks) + " blocks, layout " +
                     f.summarize_layout() + ", " +
                     std::to_string(n_seqs_) + " seqs, cap=" + std::to_string(capacity()) + ", kv=" +
-                    (session_->kv_q8() ? "q8" : "bf16") + ", mtp=" + (mtp_ ? "on" : "off");
+                    (session_->kv_q8() ? "q8" : (session_->kv_bf16z() ? "bf16z" : "bf16")) + ", mtp=" + (mtp_ ? "on" : "off");
     if (mtp_ && model_.has_draft_head_2s()) s += ", 2s-pca";
     if (mtp_ && !draft_vocab_filter_.empty()) s += ", filter=" + draft_vocab_filter_;
     if (model_.has_lm_head_rabitq()) s += ", lm_head_rabitq";
